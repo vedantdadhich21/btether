@@ -19,6 +19,7 @@
 #include <CommonCrypto/CommonDigest.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <Security/SecureTransport.h>
+#import <Cocoa/Cocoa.h>
 #include <Security/Security.h>
 
 #define BT_MAX_CONN 8
@@ -612,4 +613,72 @@ int bt_notify(const char *title, size_t tlen, const char *msg, size_t mlen) {
         _exit(1);
     }
     return p > 0 ? 0 : -1;
+}
+
+
+/* ---------- NSPasteboard clipboard bridge (automatic sync, echo suppressed) ---------- */
+static int g_pb_ready = 0;
+static NSInteger g_pb_serial = 0;
+static NSString *g_pb_last_recv = nil;
+static NSString *g_pb_last_sent = nil;
+
+int bt_pb_init(void) {
+    @autoreleasepool {
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        g_pb_serial = pb.changeCount;
+        NSString *t = [pb stringForType:NSPasteboardTypeString];
+        g_pb_last_sent = (t.length > 0) ? [t copy] : @"";
+        g_pb_last_recv = @"";
+        g_pb_ready = 1;
+        return 0;
+    }
+}
+
+int bt_pb_poll(char *out, size_t cap) {
+    @autoreleasepool {
+        if (!g_pb_ready) bt_pb_init();
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        NSInteger cur = pb.changeCount;
+        if (cur == g_pb_serial) return 0;
+        g_pb_serial = cur;
+        NSString *t = [pb stringForType:NSPasteboardTypeString];
+        if (!t || t.length == 0) return 0;
+        if ([t isEqualToString:g_pb_last_recv] || [t isEqualToString:g_pb_last_sent]) return 0;
+        g_pb_last_sent = [t copy];
+        NSData *d = [t dataUsingEncoding:NSUTF8StringEncoding];
+        size_t n = d.length < cap ? (size_t)d.length : cap;
+        memcpy(out, d.bytes, n);
+        return (int)n;
+    }
+}
+
+int bt_pb_accept(const char *data, size_t len) {
+    @autoreleasepool {
+        if (!g_pb_ready) bt_pb_init();
+        NSString *t = [[NSString alloc] initWithBytes:data length:len encoding:NSUTF8StringEncoding];
+        if (!t) return -1;
+        if ([t isEqualToString:g_pb_last_recv] || [t isEqualToString:g_pb_last_sent]) return 0;
+        g_pb_last_recv = [t copy];
+        g_pb_last_sent = [t copy];
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        [pb clearContents];
+        [pb setString:t forType:NSPasteboardTypeString];
+        g_pb_serial = pb.changeCount;
+        return 1;
+    }
+}
+
+static NSSound *g_ring_sound = nil;
+int bt_ring_mac(void) {
+    @autoreleasepool {
+        if (g_ring_sound && [g_ring_sound isPlaying]) {
+            [g_ring_sound stop];
+            return 0;
+        }
+        g_ring_sound = [NSSound soundNamed:@"Ping"];
+        if (!g_ring_sound) g_ring_sound = [NSSound soundNamed:@"Glass"];
+        if (!g_ring_sound) g_ring_sound = [NSSound soundNamed:@"Tink"];
+        [g_ring_sound play];
+        return 0;
+    }
 }

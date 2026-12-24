@@ -15,11 +15,12 @@
 - UDP discovery broadcast/listen on 1716 with the existing device ID/name, plus direct presence to the paired phone.
 - TCP listener 1716–1724 and the KDE Connect v8 handshake: plaintext identity line → **TLS role inversion** (TCP initiator is TLS server, acceptor is TLS client) → encrypted JSON-line packets.
 - Certificate pinning: the peer's SHA-256 certificate fingerprint must match `peer_fp` in config; device ID must match `peer_id`.
-- Phone → Mac: ping notifications, clipboard (auto-writes Mac clipboard via `pbcopy`), phone notifications (log + macOS Notification Center), share text, battery/telephony logging.
-- Mac → phone: `btether ping "text"` and `btether clip "text"`.
+- Phone → Mac: ping, automatic clipboard sync (NSPasteboard bridge, echo-suppressed), phone notifications (log + macOS Notification Center), share text, numeric battery/charging, telephony logging, ring Mac.
+- Mac → phone: automatic clipboard sync, `btether ping "text"`, `btether ring` (Find Phone), `btether media play|pause|toggle|next|prev`, menu bar equivalents.
+- Live verified with CMF by Nothing Phone 1: stable TLS connection, battery `31% charging=false`, clipboard both directions (phone→Mac 3366 bytes, Mac→phone 38 bytes), notifications arriving, ping/ring/media commands accepted.
 - Local control socket on `127.0.0.1:17416`: `status`, `ping`, `clip`, `stop`.
 
-Not ported yet (Tether UI/product features): full SwiftUI/menu-bar app, pairing UI, SMS/contacts browsing and reply, file transfers and Finder/SFTP/NFS drive, media control, mousepad/presenter, Tailscale/mDNS/Bonjour discovery, run-commands, notification reply. This is the headless protocol core, not a full feature clone.
+Not ported yet (Tether parity): full SwiftUI-style main window/tabs, pairing UI, SMS/contacts browsing and reply, file transfers and Finder/SFTP/NFS drive, album art/MediaRemote Mac-as-player, phone volume panel, mousepad/keyboard/presenter, Tailscale/mDNS/Bonjour discovery, run-commands, notification reply/dismiss/actions. This is not yet a full feature clone.
 
 ## Menu bar app
 

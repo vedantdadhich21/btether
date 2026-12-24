@@ -5,8 +5,8 @@ Package {
     ffi: Ffi {
         symbols: ["bt_*"]
         common: Link {
-            c_sources: ["kdc_tls.c"]
-            frameworks: ["Security", "CoreFoundation"]
+            c_sources: ["kdc_tls.m"]
+            frameworks: ["Security", "CoreFoundation", "AppKit"]
         }
     }
 }

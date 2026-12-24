@@ -16,6 +16,10 @@ extern service Kdc {
     fn conn_plain(id: i32, mut out: [u8]) -> i32 = "bt_conn_plain"
     fn conn_peer_ip(id: i32, mut out: [u8]) -> i32 = "bt_conn_peer_ip"
     fn set_clipboard(data: [u8]) -> i32 = "bt_set_clipboard"
+    fn pb_init() -> i32 = "bt_pb_init"
+    fn pb_poll(mut out: [u8]) -> i32 = "bt_pb_poll"
+    fn pb_accept(data: [u8]) -> i32 = "bt_pb_accept"
+    fn ring_mac() -> i32 = "bt_ring_mac"
     fn notify(title: [u8], msg: [u8]) -> i32 = "bt_notify"
     fn ctl_listen() -> i32 = "bt_ctl_listen"
     fn ctl_accept(fd: i32) -> i32 = "bt_ctl_accept"
@@ -109,6 +113,23 @@ priv fn vbool(v: std.json.Value) -> Option<bool> {
     }
 }
 
+priv fn vnumstr(v: std.json.Value) -> Option<str> {
+    match v {
+        .Number { value } => .Some(value.text.clone()),
+        _ => .None,
+    }
+}
+
+priv fn pkt_body_scalar_str(v: std.json.Value, key: str) -> Option<str> {
+    if vget(v, "body") is .Some(b) {
+        if vget(b, key) is .Some(x) {
+            if vstr(x) is .Some(s) { return .Some(s) }
+            return vnumstr(x)
+        }
+    }
+    .None
+}
+
 priv fn parse_packet(text: str) -> Option<std.json.Value> {
     try { .Some(std.json.decode<std.json.Value>(text)?) } catch { std.json.Bad { .. } => .None }
 }
@@ -178,6 +199,34 @@ priv fn mk_str_body_packet(kind: str, key: str, value: str) -> str needs { std.s
     return b.to_str() ?? "{}"
 }
 
+priv fn mk_empty_packet(kind: str) -> str needs { std.sys.Clock } {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_bytes("{\"id\":")
+    b.push_bytes(json_num())
+    b.push_bytes(",\"type\":\"")
+    json_escape(mut b, kind)
+    b.push_bytes("\",\"body\":{}}\n")
+    return b.to_str() ?? "{}"
+}
+
+priv fn mk_mpris_action(action: str) -> str needs { std.sys.Clock } {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_bytes("{\"id\":")
+    b.push_bytes(json_num())
+    b.push_bytes(",\"type\":\"kdeconnect.mpris.request\",\"body\":{\"action\":\"")
+    json_escape(mut b, action)
+    b.push_bytes("\"}}\n")
+    return b.to_str() ?? "{}"
+}
+
+priv fn mk_mpris_query() -> str needs { std.sys.Clock } {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_bytes("{\"id\":")
+    b.push_bytes(json_num())
+    b.push_bytes(",\"type\":\"kdeconnect.mpris.request\",\"body\":{\"requestPlayerList\":true,\"requestNowPlaying\":true,\"requestVolume\":true}}\n")
+    return b.to_str() ?? "{}"
+}
+
 priv fn mk_pair_accept() -> str needs { std.sys.Clock } {
     let b: std.bytes.Bytes = std.bytes.Bytes.new()
     b.push_bytes("{\"id\":")
@@ -213,8 +262,8 @@ priv fn handle_packet(v: std.json.Value, device_name: str, peer_id: str) needs {
         } else if kind == "kdeconnect.clipboard" || kind == "kdeconnect.clipboard.connect" {
             let content: str = pkt_body_str(v, "content") ?? ""
             if !content.is_empty() {
-                let _ = Kdc.set_clipboard(content)
-                log_line("clipboard synced (${content.len} bytes)")
+                let _ = Kdc.pb_accept(content)
+                log_line("clipboard <- phone (${content.len} bytes)")
             }
         } else if kind == "kdeconnect.notification" {
             let app: str = pkt_body_str(v, "appName") ?? "phone"
@@ -226,9 +275,19 @@ priv fn handle_packet(v: std.json.Value, device_name: str, peer_id: str) needs {
                 let _ = Kdc.notify(app, body)
             }
         } else if kind == "kdeconnect.battery" {
-            let charge: str = pkt_body_str(v, "currentCharge") ?? "?"
+            let charge: str = pkt_body_scalar_str(v, "currentCharge") ?? "?"
             let chg: bool = pkt_body_bool(v, "isCharging") ?? false
             log_line("battery: $charge% charging=$chg")
+        } else if kind == "kdeconnect.findmyphone.request" {
+            log_line("phone asked to ring this Mac")
+            let _ = Kdc.ring_mac()
+        } else if kind == "kdeconnect.mpris" {
+            let title: str = pkt_body_str(v, "title") ?? ""
+            let artist: str = pkt_body_str(v, "artist") ?? ""
+            let playing: bool = pkt_body_bool(v, "isPlaying") ?? false
+            if !title.is_empty() || !artist.is_empty() {
+                log_line("media: $title — $artist (playing=$playing)")
+            }
         } else if kind == "kdeconnect.share.request" {
             if pkt_body_str(v, "text") is .Some(t) {
                 log_line("share text (${t.len} bytes)")
@@ -330,7 +389,9 @@ priv fn run_daemon(peer_id_cfg: str, peer_fp_cfg: str, peer_ip_cfg: str, device_
     log_line("device $device_id listening tcp=$tcp_port udp=1716 ctl=17416")
     log_line("peer $peer_id fp=${peer_fp.len} bytes")
 
+    let _ = Kdc.pb_init()
     let active: i32 = -1
+    let cbuf: [u8; 16384] = [0u8; 16384]
     let rx: std.bytes.Bytes = std.bytes.Bytes.new()
     let recvbuf: [u8; 16384] = [0u8; 16384]
     let ubuf: [u8; 8192] = [0u8; 8192]
@@ -391,6 +452,7 @@ priv fn run_daemon(peer_id_cfg: str, peer_fp_cfg: str, peer_ip_cfg: str, device_
                     let ipn: i32 = Kdc.conn_peer_ip(cid, mut ctl_fbuf)
                     if ipn > 0i32 { peer_ip = std.text.from_utf8_lossy(ctl_fbuf[0..ipn.to_u64()]).trim().clone() }
                     let _ = Kdc.conn_send(active, full_id)
+                    let _ = Kdc.conn_send(active, mk_mpris_query())
                     log_line("connected from $peer_ip (fingerprint verified, ${peer_fp.len} bytes)")
                 }
             }
@@ -422,6 +484,16 @@ priv fn run_daemon(peer_id_cfg: str, peer_fp_cfg: str, peer_ip_cfg: str, device_
             }
         }
 
+        // Local clipboard -> phone (echo-suppressed in the pasteboard bridge).
+        let cbn: i32 = Kdc.pb_poll(mut cbuf)
+        if cbn > 0i32 {
+            let content: str = std.text.from_utf8_lossy(cbuf[0..cbn.to_u64()]).clone()
+            if active >= 0i32 {
+                let _ = Kdc.conn_send(active, mk_str_body_packet("kdeconnect.clipboard", "content", content))
+                log_line("clipboard -> phone (${content.len} bytes)")
+            }
+        }
+
         // Local control commands.
         if (bits & 4i32) != 0i32 {
             let cfd: i32 = Kdc.ctl_accept(ctl_fd)
@@ -440,6 +512,19 @@ priv fn run_daemon(peer_id_cfg: str, peer_fp_cfg: str, peer_ip_cfg: str, device_
                     if active < 0i32 { "no device connected\n" } else {
                         let _ = Kdc.conn_send(active, mk_str_body_packet("kdeconnect.clipboard", "content", arg))
                         "sent clipboard\n"
+                    }
+                } else if cmd == "ring" {
+                    if active < 0i32 { "no device connected\n" } else {
+                        let _ = Kdc.conn_send(active, mk_empty_packet("kdeconnect.findmyphone.request"))
+                        "ringing phone\n"
+                    }
+                } else if cmd == "media" {
+                    if active < 0i32 { "no device connected\n" } else {
+                        let act: str = if arg == "play" { "Play" } else if arg == "pause" { "Pause" } else if arg == "toggle" { "PlayPause" } else if arg == "next" { "Next" } else if arg == "prev" { "Previous" } else { "" }
+                        if act.is_empty() { "usage: media play|pause|toggle|next|prev\n" } else {
+                            let _ = Kdc.conn_send(active, mk_mpris_action(act))
+                            "sent media $act\n"
+                        }
                     }
                 } else if cmd == "status" {
                     if active < 0i32 { "disconnected\n" } else { "connected peer=$peer_ip\n" }
@@ -486,9 +571,9 @@ pub fn main() -> u8 {
         let args: Vec<str> = std.os.args()
         if args.len() > 0u64 {
             let cmd: str = args.get(0) ?? ""
-            if cmd == "ping" || cmd == "clip" || cmd == "status" || cmd == "stop" {
+            if cmd == "ping" || cmd == "clip" || cmd == "status" || cmd == "stop" || cmd == "ring" || cmd == "media" {
                 let arg: str = if args.len() > 1u64 { args.get(1) ?? "" } else { "" }
-                let req: str = if cmd == "ping" || cmd == "clip" { "$cmd\t$arg" } else { cmd.clone() }
+                let req: str = if cmd == "ping" || cmd == "clip" || cmd == "media" { "$cmd\t$arg" } else { cmd.clone() }
                 let resp: str = ctl_request(req)
                 try { std.sys.Stdio.write_out(resp)? } catch { std.sys.IoError { .. } => return 1u8 }
                 return 0u8

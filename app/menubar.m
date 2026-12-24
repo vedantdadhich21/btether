@@ -35,6 +35,8 @@ static NSString *ctl(NSString *req) {
 @property (strong) NSMenu *menu;
 @property (strong) NSMenuItem *statusItem_entry;
 @property (strong) NSMenuItem *pingItem;
+@property (strong) NSMenuItem *ringItem;
+@property (strong) NSMenuItem *mediaItem;
 @property (strong) NSMenuItem *clipItem;
 @property (strong) NSTimer *timer;
 @property BOOL connected;
@@ -101,6 +103,16 @@ static NSString *ctl(NSString *req) {
     self.pingItem.enabled = NO;
     [self.menu addItem:self.pingItem];
 
+    self.ringItem = [[NSMenuItem alloc] initWithTitle:@"Ring Phone" action:@selector(ringPhone:) keyEquivalent:@""];
+    self.ringItem.target = self;
+    self.ringItem.enabled = NO;
+    [self.menu addItem:self.ringItem];
+
+    self.mediaItem = [[NSMenuItem alloc] initWithTitle:@"Play/Pause Phone Media" action:@selector(toggleMedia:) keyEquivalent:@""];
+    self.mediaItem.target = self;
+    self.mediaItem.enabled = NO;
+    [self.menu addItem:self.mediaItem];
+
     self.clipItem = [[NSMenuItem alloc] initWithTitle:@"Send Clipboard to Phone" action:@selector(sendClipboard:) keyEquivalent:@""];
     self.clipItem.target = self;
     self.clipItem.enabled = NO;
@@ -156,6 +168,8 @@ static NSString *ctl(NSString *req) {
             [self applyState:0 peer:@""];
         }
         self.pingItem.enabled = self.connected;
+        self.ringItem.enabled = self.connected;
+        self.mediaItem.enabled = self.connected;
         self.clipItem.enabled = self.connected;
     }
 }
@@ -179,6 +193,16 @@ static NSString *ctl(NSString *req) {
         if (msg.length == 0) msg = @"Hello from Mac";
         ctl([@"ping\t" stringByAppendingString:msg]);
     }
+}
+
+- (void)ringPhone:(id)sender {
+    if (!self.connected) return;
+    ctl(@"ring");
+}
+
+- (void)toggleMedia:(id)sender {
+    if (!self.connected) return;
+    ctl(@"media\ttoggle");
 }
 
 - (void)sendClipboard:(id)sender {
