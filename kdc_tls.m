@@ -1419,6 +1419,7 @@ static void bt_draw_circle_icon(NSString *symbol, NSPoint center, CGFloat radius
 @property (nonatomic, strong) NSString *callWho;
 @property (nonatomic, assign) int callState;
 @property (nonatomic, assign) BOOL canLock;
+@property (nonatomic, assign) BOOL hasState;
 @end
 
 @interface BtPopoverPanel : NSPanel
@@ -1726,6 +1727,15 @@ static BTUI *g_bt_ui = nil;
 }
 
 - (void)showPopover:(id)sender {
+    NSString *pidPath = [NSHomeDirectory() stringByAppendingPathComponent:@".cache/btether/popover.pid"];
+    int existingPid = 0;
+    NSString *pidRaw = [NSString stringWithContentsOfFile:pidPath encoding:NSUTF8StringEncoding error:nil];
+    if (pidRaw.length) existingPid = pidRaw.intValue;
+    if (existingPid > 0 && kill((pid_t)existingPid, 0) == 0) {
+        kill((pid_t)existingPid, SIGTERM);
+        [[NSFileManager defaultManager] removeItemAtPath:pidPath error:nil];
+        return;
+    }
     if (self.popoverTask && self.popoverTask.isRunning) {
         [self.popoverTask terminate];
         self.popoverTask = nil;
@@ -1810,38 +1820,54 @@ static BTUI *g_bt_ui = nil;
     NSString *statusRaw = [self ctlRequest:@"status"];
     NSString *stateRaw = [self ctlRequest:@"state"];
     NSArray<NSString *> *slines = [statusRaw componentsSeparatedByString:@"\n"];
-    self.connected = slines.count > 0 && [slines[0] hasPrefix:@"connected"];
+    BOOL newConnected = slines.count > 0 && [slines[0] hasPrefix:@"connected"];
     NSMutableDictionary *kv = [NSMutableDictionary dictionary];
     for (NSString *line in slines) {
         NSRange r = [line rangeOfString:@"\t"];
-        if (r.location != NSNotFound) {
-            kv[[line substringToIndex:r.location]] = [line substringFromIndex:r.location + 1];
-        }
+        if (r.location != NSNotFound) kv[[line substringToIndex:r.location]] = [line substringFromIndex:r.location + 1];
     }
     for (NSString *line in [stateRaw componentsSeparatedByString:@"\n"]) {
         NSRange r = [line rangeOfString:@"\t"];
-        if (r.location != NSNotFound) {
-            kv[[line substringToIndex:r.location]] = [line substringFromIndex:r.location + 1];
-        }
+        if (r.location != NSNotFound) kv[[line substringToIndex:r.location]] = [line substringFromIndex:r.location + 1];
     }
-    self.peerName = kv[@"peer_name"] ?: @"";
-    self.peerIP = kv[@"peer_ip"] ?: @"";
-    NSString *bat = kv[@"battery"] ?: @"";
-    self.batteryText = bat.length ? bat : @"";
+    NSString *newPeerName = kv[@"peer_name"] ?: @"";
+    NSString *newPeerIP = kv[@"peer_ip"] ?: @"";
+    NSString *newBattery = kv[@"battery"] ?: @"";
     NSString *sig = kv[@"signal"] ?: @"";
+    NSString *newSignal = @"";
     if (sig.length) {
         NSArray *sp = [sig componentsSeparatedByString:@" "];
-        self.signalText = sp.count ? sp[0] : sig;
-    } else self.signalText = @"";
-    self.mediaTitleText = kv[@"media_title"] ?: @"";
-    self.mediaArtistText = kv[@"media_artist"] ?: @"";
-    self.playing = [kv[@"media_playing"] isEqualToString:@"true"];
-    self.lastArtPath = kv[@"media_art"] ?: @"";
-    self.callWho = kv[@"call_who"] ?: @"";
+        newSignal = sp.count ? sp[0] : sig;
+    }
+    NSString *newTitle = kv[@"media_title"] ?: @"";
+    NSString *newArtist = kv[@"media_artist"] ?: @"";
+    BOOL newPlaying = [kv[@"media_playing"] isEqualToString:@"true"];
+    NSString *newArt = kv[@"media_art"] ?: @"";
+    NSString *newCallWho = kv[@"call_who"] ?: @"";
     NSString *call = kv[@"call"] ?: @"";
-    self.callState = [call isEqualToString:@"ringing"] ? 1 : ([call isEqualToString:@"talking"] ? 2 : 0);
+    int newCallState = [call isEqualToString:@"ringing"] ? 1 : ([call isEqualToString:@"talking"] ? 2 : 0);
     NSString *caps = kv[@"peer_incoming_caps"] ?: @"";
-    self.canLock = [caps containsString:@"kdeconnect.lock.request"];
+    BOOL newCanLock = [caps containsString:@"kdeconnect.lock.request"];
+    BOOL changed = !self.hasState || newConnected != self.connected ||
+        ![newPeerName isEqualToString:self.peerName] || ![newPeerIP isEqualToString:self.peerIP] ||
+        ![newBattery isEqualToString:self.batteryText] || ![newSignal isEqualToString:self.signalText] ||
+        ![newTitle isEqualToString:self.mediaTitleText] || ![newArtist isEqualToString:self.mediaArtistText] ||
+        newPlaying != self.playing || ![newArt isEqualToString:self.lastArtPath] ||
+        ![newCallWho isEqualToString:self.callWho] || newCallState != self.callState || newCanLock != self.canLock;
+    if (!changed) return;
+    self.hasState = YES;
+    self.connected = newConnected;
+    self.peerName = newPeerName;
+    self.peerIP = newPeerIP;
+    self.batteryText = newBattery;
+    self.signalText = newSignal;
+    self.mediaTitleText = newTitle;
+    self.mediaArtistText = newArtist;
+    self.playing = newPlaying;
+    self.lastArtPath = newArt;
+    self.callWho = newCallWho;
+    self.callState = newCallState;
+    self.canLock = newCanLock;
     [self updateUI];
 }
 
@@ -1849,15 +1875,14 @@ static BTUI *g_bt_ui = nil;
     [self refreshFromDaemon];
 }
 
-- (void)windowDidResignKey:(NSNotification *)notification {
-    if (self.standalone) [NSApp terminate:nil];
-}
 
 - (void)runStandalonePopoverAtX:(CGFloat)x topY:(CGFloat)topY {
     self.standalone = YES;
     self.anchorX = x;
     self.anchorTopY = topY;
     self.active = YES;
+    NSString *pidPath = [NSHomeDirectory() stringByAppendingPathComponent:@".cache/btether/popover.pid"];
+    [[NSString stringWithFormat:@"%d", getpid()] writeToFile:pidPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
     self.popoverView = [[BtPopoverView alloc] initWithFrame:NSMakeRect(0, 0, 344, 320)];
     self.popoverView.controller = self;
     [self refreshFromDaemon];
@@ -1869,14 +1894,32 @@ static BTUI *g_bt_ui = nil;
     self.panel.backgroundColor = NSColor.clearColor;
     self.panel.hasShadow = YES;
     self.panel.level = NSStatusWindowLevel;
+    self.panel.animationBehavior = NSWindowAnimationBehaviorNone;
     self.panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary;
     self.panel.contentView = self.popoverView;
     [self.popoverView setFrame:NSMakeRect(0, 0, 344.0, h)];
     [self.panel setFrame:f display:YES];
     self.panel.delegate = self;
+    __weak BTUI *weakSelf = self;
+    NSEvent *mon = [NSEvent addGlobalMonitorForEventsMatchingMask:(NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown) handler:^(NSEvent *event) {
+        BTUI *strong = weakSelf;
+        if (!strong || !strong.panel) return;
+        NSPoint p = NSEvent.mouseLocation;
+        CGFloat screenH = NSScreen.mainScreen.frame.size.height;
+        if (p.y > screenH - 46.0) return; // menu-bar/status-item clicks are toggled by the main process
+        if (!NSPointInRect(p, strong.panel.frame)) {
+            dispatch_async(dispatch_get_main_queue(), ^{ [NSApp terminate:nil]; });
+        }
+    }];
+    (void)mon;
     [NSApp activateIgnoringOtherApps:YES];
+    self.panel.alphaValue = 0.0;
     [self.panel makeKeyAndOrderFront:nil];
-    NSTimer *timer = [NSTimer timerWithTimeInterval:0.45 target:self selector:@selector(timerTick:) userInfo:nil repeats:YES];
+    [NSAnimationContext runAnimationGroup:^(NSAnimationContext *context) {
+        context.duration = 0.09;
+        self.panel.animator.alphaValue = 1.0;
+    } completionHandler:nil];
+    NSTimer *timer = [NSTimer timerWithTimeInterval:0.5 target:self selector:@selector(timerTick:) userInfo:nil repeats:YES];
     [[NSRunLoop mainRunLoop] addTimer:timer forMode:NSRunLoopCommonModes];
 }
 
@@ -1977,6 +2020,8 @@ int bt_popover_run(double x, double top_y) {
         BTUI *ui = [BTUI shared];
         [ui runStandalonePopoverAtX:(CGFloat)x topY:(CGFloat)top_y];
         [NSApp run];
+        NSString *pidPath = [NSHomeDirectory() stringByAppendingPathComponent:@".cache/btether/popover.pid"];
+        [[NSFileManager defaultManager] removeItemAtPath:pidPath error:nil];
     }
     return 0;
 }
