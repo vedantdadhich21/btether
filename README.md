@@ -13,7 +13,7 @@
 
 The app has a proper branded icon (`app/AppIcon.icns`) and a lightweight single-process design:
 
-- **One idle process**: Blood daemon + native AppKit status item/popover in `btether.app/Contents/MacOS/btether` (~15 MB footprint, one Activity Monitor row; no Dock icon, no window). The popover content is built lazily on first click and released on close. The SwiftUI main window lives in an on-demand helper bundle (`BtetherWindow.app`) launched only when you choose Open btether / Open Settings; closing that window quits only the helper, never the daemon/menu bar. Earlier SwiftUI menu-bar idle was ~48 MB + ~7.6 MB daemon.
+- **One persistent idle process**: Blood daemon + native AppKit status item in `btether.app/Contents/MacOS/btether` (~15 MB footprint, one Activity Monitor row; no Dock icon, no window). Clicking the status item briefly launches a lightweight `btether --popover` child that renders the custom-drawn popover and exits on close, so AppKit's rendering caches (~29 MB transient) never accumulate in the daemon: main stays ~15 MB even after opening/closing the popover. The SwiftUI main window lives in an on-demand helper bundle (`BtetherWindow.app`) launched only when you choose Open btether / Open Settings; closing that window quits only the helper, never the daemon/menu bar.
 - **Menu-bar popover** (window-style): header + connection status, glass device card with Find / Clipboard / Send Files (and Lock only when the peer supports it) circle actions, compact Now Playing card with album art and Play/Pause + Next, menu rows for Open btether / Settings / Quit. Drop files anywhere on it to send.
 - **Main window** with sidebar (device card, Overview / Messages / Notifications / Files / Commands / Settings, badge counts, battery/signal/connection footer) and detail panes:
   - **Overview**: device hero with battery gauge and status pills, Now Playing card with album art, title/artist/album, Previous / Play-Pause / Next, progress, 15 s seek controls, volume slider, battery/cellular/connection stat cards, six quick actions, notifications and recent-file previews.
@@ -42,12 +42,12 @@ Built with `swiftc` (`app/ui/*.swift`) into `btether.app`; no Electron/Qt/WebVie
   `adb -d shell pm grant org.kde.kdeconnect_tp android.permission.READ_LOGS`,
   `adb -d shell appops set org.kde.kdeconnect_tp SYSTEM_ALERT_WINDOW allow`,
   `adb -d shell am force-stop org.kde.kdeconnect_tp`.
-  Requires USB debugging / wireless adb authorized once; afterwards Android KDE Connect reads copied text automatically and syncs it to the Mac.
+  Requires USB debugging or wireless adb paired/connected once (`adb pair <ip:pairPort> <code>`, then `adb connect <ip:debugPort>`; `adb devices` must show the phone before running the setup button/script). After that Android KDE Connect reads copied text automatically and syncs it to the Mac.
 - Mac→phone action from UI bumps the pasteboard so the daemon auto-sync bridge sends the full text without control-buffer truncation.
 
 ### Notifications
 - Incoming notifications cached (`notifs.tsv`), cancels remove entries, silent sync stored without banners.
-- **Native notifications owned by btether.app** (app icon and name) — no more Script Editor/osascript attribution. The daemon queues alerts in `alerts.tsv`; the menu-bar UI drains the queue and spawns a short-lived `btether --notify` child (same app bundle identity) to post each banner, so Notification framework memory never stays resident in the 15 MB daemon process. Ping, phone notifications, calls, shared text/links, and received files use this queue. Byte-count-only logs.
+- **Native notifications owned by btether.app** (app icon and name) using `UNUserNotificationCenter` — no Script Editor/osascript attribution. The daemon queues alerts in `alerts.tsv`; the menu-bar UI drains the queue and spawns a short-lived `btether --notify` child (same app bundle identity) that posts the banner via UserNotifications and exits, so Notification framework memory never stays resident in the 15 MB daemon process. Verified delivery log: `notify ok: WhatsApp`, `notify ok: Messages`. Allow btether notifications once if prompted (Settings → Permissions → Open Settings). Ping, phone notifications, calls, shared text/links, and received files use this queue. Byte-count-only logs.
 - **Live verified**: active notifications from Cherrygram/Snapchat received and shown in UI; lock capability parsed from peer identity (814 bytes of phone capabilities).
 - Inline reply (`kdeconnect.notification.reply`) and dismiss (`kdeconnect.notification.request` cancel) from UI/CLI; mock-verified.
 - Active notification request and manual Refresh.
@@ -117,6 +117,6 @@ open btether.app
 ## Honest notes
 
 - Tether is GPL-2.0; this project follows the same license and reads the user's existing Tether pairing files.
-- Idle footprint is ~15 MB in a single process (Blood daemon + AppKit status item). A minimal empty AppKit status-item process alone measures ~10–11 MB on this macOS, so under 10 MB is not achievable with a native menu-bar app; the main-window helper adds ~33 MB only while open. After opening the popover once, AppKit caches keep ~26 MB until relaunch.
+- Idle footprint is ~15 MB in a single persistent process (Blood daemon + AppKit status item). A minimal empty AppKit status-item process alone measures ~10–11 MB on this macOS, so under 10 MB is not achievable with a native menu-bar app; the popover child is ~29 MB only while open, the main-window helper ~33 MB only while open.
 - The daemon is single-threaded: incoming payload fetch and outgoing `sendfile` still run synchronously in the event loop, so a transfer can delay other packets/control replies until it finishes.
 - If the phone is asleep/off Wi-Fi it shows “Waiting for phone”; it reconnects on UDP discovery or outbound dial when reachable.
