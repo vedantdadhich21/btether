@@ -1,0 +1,13 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/btether
+/btether
+tests/mock_key.pem
+tests/mock_cert.pem
+tests/mock.env

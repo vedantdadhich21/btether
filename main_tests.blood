@@ -1,0 +1,32 @@
+namespace btether
+
+test "config parser reads key=value lines" {
+    let cfg: str = "# comment\ndevice_name=Mac\npeer_ip=192.168.1.38\n"
+    assert (config_get(cfg, "device_name") ?? "") == "Mac"
+    assert (config_get(cfg, "peer_ip") ?? "") == "192.168.1.38"
+    assert config_get(cfg, "missing") is .None
+}
+
+test "json escaping keeps quotes safe" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    json_escape(mut b, "a\"b\\c")
+    assert (b.to_str() ?? "") == "a\\\"b\\\\c"
+}
+
+test "case-insensitive fingerprint compare" {
+    assert eq_icase("aa:BB", "AA:bb")
+    assert !eq_icase("aa:bb", "aa:bc")
+}
+
+test "packet builders produce parseable JSON" {
+    provide { std.sys.Clock.Live } {
+        let pkt: str = mk_str_body_packet("kdeconnect.ping", "message", "hi \"there\"")
+        match parse_packet(pkt) {
+            .Some(v) => {
+                assert (pkt_type(v) ?? "") == "kdeconnect.ping"
+                assert (pkt_body_str(v, "message") ?? "") == "hi \"there\""
+            },
+            .None => assert false,
+        }
+    }
+}

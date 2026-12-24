@@ -1,0 +1,615 @@
+/*
+ * kdc_tls.c — tiny macOS socket + SecureTransport bridge for btether.
+ * KDE Connect v8 swaps TLS roles: the TCP initiator is the TLS server, the
+ * acceptor is the TLS client. Both sides pin self-signed certificates by hand.
+ */
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <CommonCrypto/CommonDigest.h>
+#include <CoreFoundation/CoreFoundation.h>
+#include <Security/SecureTransport.h>
+#include <Security/Security.h>
+
+#define BT_MAX_CONN 8
+#define BT_MAX_LINE 65536
+
+typedef struct {
+    int used;
+    int fd;
+    SSLContextRef ctx;
+    char peer_ip[64];
+    int peer_port;
+    char plain[BT_MAX_LINE];
+    int plain_len;
+    char fp[128];
+} BtConn;
+
+static SecIdentityRef g_identity = NULL;
+static BtConn g_conns[BT_MAX_CONN];
+
+static OSStatus bt_read_cb(SSLConnectionRef ref, void *data, size_t *len) {
+    int fd = (int)(intptr_t)ref;
+    size_t want = *len, got = 0;
+    uint8_t *p = (uint8_t *)data;
+    while (got < want) {
+        ssize_t n = read(fd, p + got, want - got);
+        if (n > 0) {
+            got += (size_t)n;
+        } else if (n == 0) {
+            *len = got;
+            return got == want ? noErr : errSSLClosedGraceful;
+        } else {
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                *len = got;
+                return errSSLWouldBlock;
+            }
+            if (errno == ECONNRESET || errno == EPIPE || errno == ENOTCONN) {
+                *len = got;
+                return got > 0 ? errSSLWouldBlock : errSSLClosedGraceful;
+            }
+            *len = got;
+            return errSSLClosedAbort;
+        }
+    }
+    *len = got;
+    return noErr;
+}
+
+static OSStatus bt_write_cb(SSLConnectionRef ref, const void *data, size_t *len) {
+    int fd = (int)(intptr_t)ref;
+    size_t want = *len, sent = 0;
+    const uint8_t *p = (const uint8_t *)data;
+    while (sent < want) {
+        ssize_t n = write(fd, p + sent, want - sent);
+        if (n > 0) {
+            sent += (size_t)n;
+        } else if (n == 0) {
+            *len = sent;
+            return sent == want ? noErr : errSSLClosedGraceful;
+        } else {
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                *len = sent;
+                return errSSLWouldBlock;
+            }
+            if (errno == EPIPE || errno == ECONNRESET || errno == ESHUTDOWN) {
+                *len = sent;
+                return errSSLClosedGraceful;
+            }
+            *len = sent;
+            return errSSLClosedAbort;
+        }
+    }
+    *len = sent;
+    return noErr;
+}
+
+static int bt_wait_io(int fd, short events, int ms) {
+    struct pollfd pfd;
+    pfd.fd = fd;
+    pfd.events = events;
+    pfd.revents = 0;
+    return poll(&pfd, 1, ms);
+}
+
+static OSStatus bt_drive_handshake(SSLContextRef ctx, int fd, int timeout_ms) {
+    OSStatus st = errSSLWouldBlock;
+    int waited = 0;
+    while (st == errSSLWouldBlock || st == errSSLPeerAuthCompleted || st == errSSLClientCertRequested) {
+        if (waited > timeout_ms) return errSSLWouldBlock;
+        st = SSLHandshake(ctx);
+        if (st == errSSLWouldBlock) {
+            if (bt_wait_io(fd, POLLIN, 50) == 0) waited += 50;
+        }
+    }
+    return st;
+}
+
+static SSLContextRef bt_new_tls(int fd, int is_server) {
+    SSLContextRef ctx = SSLCreateContext(kCFAllocatorDefault,
+        is_server ? kSSLServerSide : kSSLClientSide, kSSLStreamType);
+    if (!ctx) return NULL;
+    SSLSetIOFuncs(ctx, bt_read_cb, bt_write_cb);
+    SSLSetConnection(ctx, (SSLConnectionRef)(intptr_t)fd);
+    if (g_identity) {
+        const void *vals[1] = { g_identity };
+        CFArrayRef certs = CFArrayCreate(kCFAllocatorDefault, vals, 1, &kCFTypeArrayCallBacks);
+        if (certs) {
+            SSLSetCertificate(ctx, certs);
+            CFRelease(certs);
+        }
+    }
+    if (is_server) {
+        SSLSetClientSideAuthenticate(ctx, kAlwaysAuthenticate);
+        SSLSetSessionOption(ctx, kSSLSessionOptionBreakOnClientAuth, true);
+    } else {
+        SSLSetSessionOption(ctx, kSSLSessionOptionBreakOnServerAuth, true);
+        SSLSetSessionOption(ctx, kSSLSessionOptionBreakOnCertRequested, true);
+    }
+    return ctx;
+}
+
+static void bt_peer_fp(SSLContextRef ctx, char *out, int cap) {
+    out[0] = 0;
+    SecTrustRef trust = NULL;
+    if (SSLCopyPeerTrust(ctx, &trust) != noErr || !trust) return;
+    CFArrayRef chain = SecTrustCopyCertificateChain(trust);
+    if (!chain) {
+        CFRelease(trust);
+        return;
+    }
+    if (CFArrayGetCount(chain) > 0) {
+        SecCertificateRef leaf = (SecCertificateRef)CFArrayGetValueAtIndex(chain, 0);
+        if (leaf) {
+            CFDataRef der = SecCertificateCopyData(leaf);
+            if (der) {
+                unsigned char md[CC_SHA256_DIGEST_LENGTH];
+                CC_SHA256(CFDataGetBytePtr(der), (CC_LONG)CFDataGetLength(der), md);
+                int pos = 0;
+                for (int i = 0; i < CC_SHA256_DIGEST_LENGTH && pos + 4 < cap; i++) {
+                    pos += snprintf(out + pos, (size_t)(cap - pos), i ? ":%02x" : "%02x", md[i]);
+                }
+                CFRelease(der);
+            }
+        }
+    }
+    CFRelease(chain);
+    CFRelease(trust);
+}
+
+static void bt_conn_clear(int id) {
+    BtConn *c = &g_conns[id];
+    if (c->ctx) {
+        SSLClose(c->ctx);
+        CFRelease(c->ctx);
+    }
+    if (c->fd >= 0) {
+        shutdown(c->fd, SHUT_RDWR);
+        close(c->fd);
+    }
+    memset(c, 0, sizeof(*c));
+    c->fd = -1;
+}
+
+static int bt_slot(void) {
+    for (int i = 0; i < BT_MAX_CONN; i++) {
+        if (!g_conns[i].used) return i;
+    }
+    return -1;
+}
+
+int bt_init(const char *p12_path, const char *passphrase) {
+    FILE *f = fopen(p12_path, "rb");
+    if (!f) return -1;
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz <= 0 || sz > 1024 * 1024) {
+        fclose(f);
+        return -2;
+    }
+    uint8_t *buf = (uint8_t *)malloc((size_t)sz);
+    if (!buf) {
+        fclose(f);
+        return -3;
+    }
+    if (fread(buf, 1, (size_t)sz, f) != (size_t)sz) {
+        free(buf);
+        fclose(f);
+        return -4;
+    }
+    fclose(f);
+    CFDataRef data = CFDataCreate(kCFAllocatorDefault, buf, (CFIndex)sz);
+    free(buf);
+    if (!data) return -5;
+    CFStringRef pw = CFStringCreateWithCString(kCFAllocatorDefault, passphrase, kCFStringEncodingUTF8);
+    const void *keys[2] = { kSecImportExportPassphrase, kSecImportToMemoryOnly };
+    const void *vals[2] = { pw, kCFBooleanTrue };
+    CFDictionaryRef opts = CFDictionaryCreate(kCFAllocatorDefault, keys, vals, 2,
+        &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFArrayRef items = NULL;
+    OSStatus st = SecPKCS12Import(data, opts, &items);
+    CFRelease(opts);
+    CFRelease(pw);
+    CFRelease(data);
+    if (st != errSecSuccess || !items || CFArrayGetCount(items) == 0) {
+        if (items) CFRelease(items);
+        return -6;
+    }
+    CFDictionaryRef first = (CFDictionaryRef)CFArrayGetValueAtIndex(items, 0);
+    CFTypeRef id = CFDictionaryGetValue(first, kSecImportItemIdentity);
+    if (!id) {
+        CFRelease(items);
+        return -7;
+    }
+    if (g_identity) CFRelease(g_identity);
+    g_identity = (SecIdentityRef)CFRetain(id);
+    CFRelease(items);
+    return 0;
+}
+
+static int bt_set_common_opts(int fd) {
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    return 0;
+}
+
+int bt_listener_open(int port) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((uint16_t)port);
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(fd);
+        return -1;
+    }
+    if (listen(fd, 16) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+int bt_udp_open(int port) {
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) return -1;
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
+    setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &one, sizeof(one));
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((uint16_t)port);
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(fd);
+        return -1;
+    }
+    int flags = fcntl(fd, F_GETFL, 0);
+    fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    return fd;
+}
+
+int bt_udp_send(int fd, const char *ip, size_t ip_len, int port, const char *data, size_t len) {
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((uint16_t)port);
+    char ipbuf[64];
+    if (ip_len >= sizeof(ipbuf)) return -1;
+    memcpy(ipbuf, ip, ip_len);
+    ipbuf[ip_len] = 0;
+    if (ip_len == 0) {
+        addr.sin_addr.s_addr = htonl(INADDR_BROADCAST);
+    } else if (inet_pton(AF_INET, ipbuf, &addr.sin_addr) != 1) {
+        return -1;
+    }
+    ssize_t n = sendto(fd, data, len, 0, (struct sockaddr *)&addr, sizeof(addr));
+    return n == (ssize_t)len ? 0 : -1;
+}
+
+int bt_udp_recv(int fd, char *buf, size_t cap, char *from_ip, size_t ip_cap) {
+    struct sockaddr_in addr;
+    socklen_t alen = sizeof(addr);
+    ssize_t n = recvfrom(fd, buf, cap, 0, (struct sockaddr *)&addr, &alen);
+    if (n < 0) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
+        return -1;
+    }
+    if (from_ip && ip_cap > 0) inet_ntop(AF_INET, &addr.sin_addr, from_ip, (socklen_t)ip_cap);
+    return (int)n;
+}
+
+int bt_accept(int listener_fd) {
+    int id = bt_slot();
+    if (id < 0) return -2;
+    struct sockaddr_in peer;
+    socklen_t plen = sizeof(peer);
+    int fd = accept(listener_fd, (struct sockaddr *)&peer, &plen);
+    if (fd < 0) return -1;
+    bt_set_common_opts(fd);
+
+    char line[BT_MAX_LINE];
+    int n = 0;
+    struct timeval tv;
+    tv.tv_sec = 5;
+    tv.tv_usec = 0;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    while (n < BT_MAX_LINE - 1) {
+        char c;
+        ssize_t r = read(fd, &c, 1);
+        if (r == 1) {
+            if (c == '\n') break;
+            line[n++] = c;
+        } else if (r < 0 && errno == EINTR) {
+            continue;
+        } else {
+            close(fd);
+            return -3;
+        }
+    }
+    line[n] = 0;
+
+    int flags = fcntl(fd, F_GETFL, 0);
+    fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+
+    SSLContextRef ctx = bt_new_tls(fd, 0);
+    if (!ctx) {
+        close(fd);
+        return -4;
+    }
+    OSStatus st = bt_drive_handshake(ctx, fd, 10000);
+    if (st != noErr) {
+        fprintf(stderr, "[kdc_tls] accept handshake failed status=%d\n", (int)st);
+        SSLClose(ctx);
+        CFRelease(ctx);
+        close(fd);
+        return -5;
+    }
+
+    BtConn *c = &g_conns[id];
+    memset(c, 0, sizeof(*c));
+    c->used = 1;
+    c->fd = fd;
+    c->ctx = ctx;
+    inet_ntop(AF_INET, &peer.sin_addr, c->peer_ip, sizeof(c->peer_ip));
+    c->peer_port = ntohs(peer.sin_port);
+    c->plain_len = n;
+    if (n < BT_MAX_LINE) memcpy(c->plain, line, (size_t)n + 1);
+    bt_peer_fp(ctx, c->fp, sizeof(c->fp));
+    return id;
+}
+
+int bt_connect(const char *ip, size_t ip_len, int port, const char *identity_line, size_t len) {
+    int id = bt_slot();
+    if (id < 0) return -2;
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    bt_set_common_opts(fd);
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((uint16_t)port);
+    char ipbuf[64];
+    if (ip_len >= sizeof(ipbuf)) { close(fd); return -1; }
+    memcpy(ipbuf, ip, ip_len);
+    ipbuf[ip_len] = 0;
+    if (inet_pton(AF_INET, ipbuf, &addr.sin_addr) != 1) {
+        close(fd);
+        return -1;
+    }
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(fd);
+        return -3;
+    }
+    if (write(fd, identity_line, len) != (ssize_t)len) {
+        close(fd);
+        return -4;
+    }
+    int flags = fcntl(fd, F_GETFL, 0);
+    fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    SSLContextRef ctx = bt_new_tls(fd, 1);
+    if (!ctx) {
+        close(fd);
+        return -5;
+    }
+    OSStatus st = bt_drive_handshake(ctx, fd, 10000);
+    if (st != noErr) {
+        SSLClose(ctx);
+        CFRelease(ctx);
+        close(fd);
+        return -6;
+    }
+    BtConn *c = &g_conns[id];
+    memset(c, 0, sizeof(*c));
+    c->used = 1;
+    c->fd = fd;
+    c->ctx = ctx;
+    snprintf(c->peer_ip, sizeof(c->peer_ip), "%s", ipbuf);
+    c->peer_port = port;
+    bt_peer_fp(ctx, c->fp, sizeof(c->fp));
+    return id;
+}
+
+int bt_conn_fd(int id) {
+    if (id < 0 || id >= BT_MAX_CONN || !g_conns[id].used) return -1;
+    return g_conns[id].fd;
+}
+
+int bt_conn_recv(int id, char *buf, size_t cap) {
+    if (id < 0 || id >= BT_MAX_CONN || !g_conns[id].used) return -1;
+    BtConn *c = &g_conns[id];
+    size_t got = 0;
+    OSStatus st = SSLRead(c->ctx, buf, cap, &got);
+    if (got > 0) return (int)got;
+    if (st == errSSLWouldBlock) return 0;
+    return -1;
+}
+
+int bt_conn_send(int id, const char *buf, size_t len) {
+    if (id < 0 || id >= BT_MAX_CONN || !g_conns[id].used) return -1;
+    BtConn *c = &g_conns[id];
+    size_t off = 0;
+    while (off < len) {
+        size_t w = 0;
+        OSStatus st = SSLWrite(c->ctx, buf + off, len - off, &w);
+        off += w;
+        if (st == errSSLWouldBlock) {
+            bt_wait_io(c->fd, POLLOUT, 200);
+            continue;
+        }
+        if (st != noErr) return -1;
+    }
+    /* flush SecureTransport's pending record tail */
+    for (int i = 0; i < 50; i++) {
+        size_t w = 0;
+        OSStatus st = SSLWrite(c->ctx, NULL, 0, &w);
+        if (st == errSSLWouldBlock) {
+            bt_wait_io(c->fd, POLLOUT, 50);
+            continue;
+        }
+        if (st != noErr) return -1;
+        break;
+    }
+    return len;
+}
+
+void bt_conn_close(int id) {
+    if (id < 0 || id >= BT_MAX_CONN || !g_conns[id].used) return;
+    bt_conn_clear(id);
+}
+
+int bt_conn_fingerprint(int id, char *out, size_t cap) {
+    if (id < 0 || id >= BT_MAX_CONN || !g_conns[id].used || !out || cap == 0) return -1;
+    int n = snprintf(out, cap, "%s", g_conns[id].fp);
+    return n > 0 ? n : 0;
+}
+
+int bt_conn_plain(int id, char *out, size_t cap) {
+    if (id < 0 || id >= BT_MAX_CONN || !g_conns[id].used || !out || cap == 0) return -1;
+    snprintf(out, cap, "%s", g_conns[id].plain);
+    return g_conns[id].plain_len;
+}
+
+int bt_conn_peer_ip(int id, char *out, size_t cap) {
+    if (id < 0 || id >= BT_MAX_CONN || !g_conns[id].used || !out || cap == 0) return -1;
+    int n = snprintf(out, cap, "%s", g_conns[id].peer_ip);
+    return n > 0 ? n : 0;
+}
+
+/* bit 0 = listener, bit 1 = udp, bit 2 = control listener, bits 3.. = connection slot readable */
+int bt_poll(int listener_fd, int udp_fd, int ctl_fd, int timeout_ms) {
+    struct pollfd pfds[3 + BT_MAX_CONN];
+    int nfds = 0;
+    int li = -1, ui = -1, ci = -1;
+    if (listener_fd >= 0) { li = nfds; pfds[nfds].fd = listener_fd; pfds[nfds].events = POLLIN; pfds[nfds].revents = 0; nfds++; }
+    if (udp_fd >= 0) { ui = nfds; pfds[nfds].fd = udp_fd; pfds[nfds].events = POLLIN; pfds[nfds].revents = 0; nfds++; }
+    if (ctl_fd >= 0) { ci = nfds; pfds[nfds].fd = ctl_fd; pfds[nfds].events = POLLIN; pfds[nfds].revents = 0; nfds++; }
+    int cidx[BT_MAX_CONN];
+    for (int i = 0; i < BT_MAX_CONN; i++) {
+        cidx[i] = -1;
+        if (g_conns[i].used) {
+            cidx[i] = nfds;
+            pfds[nfds].fd = g_conns[i].fd;
+            pfds[nfds].events = POLLIN;
+            pfds[nfds].revents = 0;
+            nfds++;
+        }
+    }
+    int pr = poll(pfds, (nfds_t)nfds, timeout_ms);
+    if (pr <= 0) return 0;
+    int bits = 0;
+    if (li >= 0 && (pfds[li].revents & (POLLIN | POLLERR | POLLHUP))) bits |= 1;
+    if (ui >= 0 && (pfds[ui].revents & POLLIN)) bits |= 2;
+    if (ci >= 0 && (pfds[ci].revents & POLLIN)) bits |= 4;
+    for (int i = 0; i < BT_MAX_CONN; i++) {
+        if (cidx[i] >= 0 && (pfds[cidx[i]].revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL))) bits |= (1 << (3 + i));
+    }
+    return bits;
+}
+
+/* Localhost control plane: one-line commands to the running daemon. */
+int bt_ctl_listen(void) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(17416);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) { close(fd); return -1; }
+    if (listen(fd, 8) != 0) { close(fd); return -1; }
+    return fd;
+}
+
+int bt_ctl_accept(int ctl_fd) {
+    int fd = accept(ctl_fd, NULL, NULL);
+    return fd;
+}
+
+int bt_ctl_client(const char *req, size_t len, char *resp, size_t cap) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(17416);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) { close(fd); return -1; }
+    if (write(fd, req, len) != (ssize_t)len || write(fd, "\n", 1) != 1) { close(fd); return -1; }
+    size_t got = 0;
+    while (got + 1 < cap) {
+        ssize_t n = read(fd, resp + got, cap - 1 - got);
+        if (n <= 0) break;
+        got += (size_t)n;
+    }
+    resp[got] = 0;
+    close(fd);
+    return (int)got;
+}
+
+int bt_set_clipboard(const char *data, size_t len) {
+    FILE *p = popen("/usr/bin/pbcopy", "w");
+    if (!p) return -1;
+    size_t w = fwrite(data, 1, len, p);
+    int rc = pclose(p);
+    return (w == len && rc == 0) ? 0 : -1;
+}
+
+int bt_ctl_read(int fd, char *buf, size_t cap) {
+    if (fd < 0 || cap == 0) return -1;
+    ssize_t n = read(fd, buf, cap);
+    return n > 0 ? (int)n : 0;
+}
+
+int bt_ctl_reply(int fd, const char *data, size_t len) {
+    if (fd < 0) return -1;
+    ssize_t w = write(fd, data, len);
+    close(fd);
+    return w == (ssize_t)len ? 0 : -1;
+}
+
+static void bt_as_escape(char *dst, size_t cap, const char *src, size_t len) {
+    size_t o = 0;
+    for (size_t i = 0; i < len && o + 2 < cap; i++) {
+        char c = src[i];
+        if (c == '"' || c == '\\') { dst[o++] = '\\'; dst[o++] = c; }
+        else if (c == '\n' || c == '\r' || c == '\t') { dst[o++] = ' '; }
+        else { dst[o++] = c; }
+    }
+    dst[o] = 0;
+}
+
+int bt_notify(const char *title, size_t tlen, const char *msg, size_t mlen) {
+    char et[256], em[1024], script[1600];
+    bt_as_escape(et, sizeof(et), title, tlen);
+    bt_as_escape(em, sizeof(em), msg, mlen);
+    snprintf(script, sizeof(script), "display notification \"%s\" with title \"%s\"", em, et);
+    pid_t p = fork();
+    if (p == 0) {
+        execl("/usr/bin/osascript", "osascript", "-e", script, (char *)NULL);
+        _exit(1);
+    }
+    return p > 0 ? 0 : -1;
+}
