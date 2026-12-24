@@ -105,8 +105,44 @@ struct SettingsPane: View {
                 .padding(.vertical, 10)
             }
 
+            SectionHeader(title: "Phone Notes")
+            GlassCard(padding: 12, radius: 14) {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(alignment: .top, spacing: 9) {
+                        Image(systemName: "doc.on.clipboard").foregroundStyle(Theme.accent).frame(width: 18)
+                        Text("Android 10+ blocks background clipboard reads. Mac → phone copies sync automatically; to send a phone copy to the Mac, tap Send Clipboard in KDE Connect's notification or Quick Settings tile.")
+                            .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
+                    HStack(alignment: .top, spacing: 9) {
+                        Image(systemName: "lock.fill").foregroundStyle(model.supportsLock ? Theme.accent : .secondary).frame(width: 18)
+                        Text(model.supportsLock ? "Remote lock is supported by this phone." : "Remote lock is not supported by this phone: KDE Connect Android does not advertise the lock capability on this device.")
+                            .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+
             SectionHeader(title: "Permissions")
             CardGroup {
+                HStack(spacing: 11) {
+                    iconBox("bell.badge.fill", tint: Theme.accent)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Notifications")
+                            .font(.subheadline.weight(.medium))
+                        Text("Phone notifications, pings and file alerts are shown as native btether notifications.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Open Settings…") {
+                        if let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension") {
+                            NSWorkspace.shared.open(url)
+                        }
+                    }
+                    .buttonStyle(PillButtonStyle())
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                InsetDivider(leading: 52)
                 HStack(spacing: 11) {
                     iconBox("cursorarrow.motionlines", tint: Theme.accent)
                     VStack(alignment: .leading, spacing: 1) {

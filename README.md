@@ -6,14 +6,15 @@
 
 | | Tether (SwiftUI) | btether |
 |---|---:|---:|
-| Physical footprint | 23 MB background published; 50–80 MB window open | **daemon ~7.7 MB + SwiftUI app ~46 MB window open** (`footprint`) |
+| Physical footprint | 23 MB background published; 50–80 MB window open | **menu-bar idle: ~22 MB app + ~7.5 MB daemon; window open: ~52 MB app + ~7.5 MB daemon** (`footprint`) |
 | Binary | ~2.3 MB | ~0.6 MB daemon + ~2.5 MB UI |
 
 ## App UI
 
-The flat `NSMenu` was replaced with a native app:
+The flat `NSMenu` was replaced with a native SwiftUI app with a proper branded app icon (`app/AppIcon.icns`):
 
-- **Menu-bar popover** (window-style): header + connection status, glass device card with Find / Lock / Clipboard / Send Files circle actions, compact Now Playing card with album art and Play/Pause + Next, menu rows for Open btether / Settings / Quit. Drop files anywhere on it to send.
+- **Launch is menu-bar-only**: accessory activation policy, no window, no Dock icon, and only status/state/alerts are polled (~22 MB footprint instead of ~48 MB). Open the main window from the popover; closing it releases the window, switches back to accessory and clears heavy caches; the app keeps running in the menu bar.
+- **Menu-bar popover** (window-style): header + connection status, glass device card with Find / Clipboard / Send Files (and Lock only when the peer supports it) circle actions, compact Now Playing card with album art and Play/Pause + Next, menu rows for Open btether / Settings / Quit. Drop files anywhere on it to send.
 - **Main window** with sidebar (device card, Overview / Messages / Notifications / Files / Commands / Settings, badge counts, battery/signal/connection footer) and detail panes:
   - **Overview**: device hero with battery gauge and status pills, Now Playing card with album art, title/artist/album, Previous / Play-Pause / Next, progress, 15 s seek controls, volume slider, battery/cellular/connection stat cards, six quick actions, notifications and recent-file previews.
   - **Messages**: searchable thread list with resolved contact names and avatars, conversation bubbles with timestamps, Load Earlier, composer, New Message sheet.
@@ -34,12 +35,15 @@ Built with `swiftc` (`app/ui/*.swift`) into `btether.app`; no Electron/Qt/WebVie
 - Capability advertising for implemented plugins.
 
 ### Clipboard
-- Automatic bidirectional NSPasteboard sync, echo-suppressed; phone clearing clipboard clears the Mac clipboard; live verified both directions.
+- Automatic **Mac → phone** clipboard sync, echo-suppressed; phone clearing clipboard clears the Mac clipboard.
+- Plain `kdeconnect.clipboard` and timestamped `kdeconnect.clipboard.connect` handled separately: connect packets with timestamp ≤ 0 or older than our last local change are ignored so stale phone caches don't overwrite a newer Mac clipboard. Echo regression fixed (current pasteboard compared, not stale last-sent string).
+- **Android 10+ restriction (not a btether/Tether bug):** Android blocks background apps from reading the clipboard, so automatic **phone → Mac** copying is not possible in stock KDE Connect Android. Copy on the phone and tap **Send Clipboard** in KDE Connect's persistent notification (or Android 14+ Quick Settings tile); the Mac receives it immediately. True auto-sync requires KDE Connect's documented `adb shell pm grant org.kde.kdeconnect_tp android.permission.READ_LOGS` + overlay workaround on the phone. This is stated in Settings → Phone Notes.
 - Mac→phone action from UI bumps the pasteboard so the daemon auto-sync bridge sends the full text without control-buffer truncation.
 
 ### Notifications
-- Incoming notifications cached (`notifs.tsv`), cancels remove entries, silent sync stored without banners; banners via `osascript` with byte-count-only logs.
-- **Live mpris/lead test**: active notifications from Cherrygram/Snapchat received and shown in UI.
+- Incoming notifications cached (`notifs.tsv`), cancels remove entries, silent sync stored without banners.
+- **Native notifications owned by btether.app** (`UserNotifications`, app icon and name) — no more Script Editor/osascript attribution. The daemon queues alerts in `alerts.tsv`; the app polls `alerts`, posts banners/sounds, and acknowledges with `clearalerts`. Ping, phone notifications, calls, shared text/links, and received files use this queue. byte-count-only logs.
+- **Live verified**: active notifications from Cherrygram/Snapchat received and shown in UI; lock capability parsed from peer identity (814 bytes of phone capabilities).
 - Inline reply (`kdeconnect.notification.reply`) and dismiss (`kdeconnect.notification.request` cancel) from UI/CLI; mock-verified.
 - Active notification request and manual Refresh.
 
@@ -49,7 +53,8 @@ Built with `swiftc` (`app/ui/*.swift`) into `btether.app`; no Electron/Qt/WebVie
 - **Live verified**: 700 contacts synced via UID/timestamp diff → vCard fetch.
 
 ### Calls, status, lock
-- Battery (numeric), connectivity (network type + strongest signal), lock state and lock command, mute ringer, telephony notifications (with cancel handling).
+- Battery (numeric), connectivity (network type + strongest signal), lock state, mute ringer, telephony notifications (with cancel handling).
+- **Lock Phone:** KDE Connect for Android has no lock plugin (no `kdeconnect.lock.request` capability, no device-admin receiver). btether parses the phone's advertised capabilities, refuses to send a useless request, hides the Lock action when unsupported, and explains it in Settings → Phone Notes. The packet format matches Tether for desktop peers that do support lock.
 - Ring Phone (`kdeconnect.findmyphone.request`) live verified; ring Mac plays a system sound.
 
 ### Media and volume — fixed
@@ -106,6 +111,6 @@ The app shows the main window on launch (pass `--background` or close the window
 ## Honest notes
 
 - Tether is GPL-2.0; this project follows the same license and reads the user's existing Tether pairing files.
-- The SwiftUI UI raises app footprint to ~46 MB while the window is open (daemon stays ~7.7 MB); this is comparable to Tether's 50–80 MB window-open range but above its 23 MB background figure.
+- The SwiftUI app is ~22 MB menu-bar idle (daemon ~7.5 MB) and ~52 MB with the main window open (daemon stays ~7.5 MB); window close releases the hosting view and heavy caches, returning to idle footprint.
 - The daemon is single-threaded: incoming payload fetch and outgoing `sendfile` still run synchronously in the event loop, so a transfer can delay other packets/control replies until it finishes.
 - If the phone is asleep/off Wi-Fi it shows “Waiting for phone”; it reconnects on UDP discovery or outbound dial when reachable.

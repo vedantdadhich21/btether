@@ -146,8 +146,14 @@ def main():
     for t in ["kdeconnect.mpris.request", "kdeconnect.sms.request_conversations",
               "kdeconnect.notification.request", "kdeconnect.contacts.request_all_uids_timestamps",
               "kdeconnect.systemvolume.request", "kdeconnect.systemvolume",
-              "kdeconnect.runcommand", "kdeconnect.mousepad.keyboardstate", "kdeconnect.lock.request"]:
+              "kdeconnect.runcommand", "kdeconnect.mousepad.keyboardstate"]:
         check("initial request " + t, t in types)
+    check("no lock probe when capability not yet known", "kdeconnect.lock.request" not in types)
+    p.send("kdeconnect.identity", {"deviceId": MOCK_ID, "deviceName": "Mock Phone", "deviceType": "phone",
+                                  "protocolVersion": 8,
+                                  "incomingCapabilities": ["kdeconnect.ping", "kdeconnect.lock.request", "kdeconnect.mpris.request"],
+                                  "outgoingCapabilities": ["kdeconnect.ping"]})
+    time.sleep(0.35); p.pump(0.25)
 
     # Phone media state: Android requires every non-list MPRIS request to carry the exact player name.
     p.send("kdeconnect.mpris", {"playerList": ["Spotify", "Nothing Widgets"], "supportAlbumArtPayload": True})

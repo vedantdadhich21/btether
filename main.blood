@@ -46,7 +46,7 @@ extern service Kdc {
     fn mousepad(dx: f64, dy: f64, x: f64, y: f64, has_xy: i32, single: i32, dbl: i32, middle: i32, right: i32, hold: i32, release: i32, scroll: i32, ctrl: i32, alt: i32, shift: i32, superk: i32, key: [u8], special: i32) -> i32 = "bt_mousepad"
 }
 
-priv const IDENTITY_EXTRA: str = "\"incomingCapabilities\":[\"kdeconnect.ping\",\"kdeconnect.clipboard\",\"kdeconnect.clipboard.connect\",\"kdeconnect.notification\",\"kdeconnect.notification.request\",\"kdeconnect.notification.reply\",\"kdeconnect.battery\",\"kdeconnect.connectivity_report\",\"kdeconnect.telephony\",\"kdeconnect.share.request\",\"kdeconnect.share.request.update\",\"kdeconnect.findmyphone.request\",\"kdeconnect.sms.messages\",\"kdeconnect.sms.attachment_file\",\"kdeconnect.mpris\",\"kdeconnect.contacts.response_uids_timestamps\",\"kdeconnect.contacts.response_vcards\",\"kdeconnect.sftp\",\"kdeconnect.runcommand\",\"kdeconnect.runcommand.request\",\"kdeconnect.lock\",\"kdeconnect.lock.request\",\"kdeconnect.systemvolume\",\"kdeconnect.systemvolume.request\",\"kdeconnect.mousepad.request\",\"kdeconnect.mousepad.keyboardstate\",\"kdeconnect.mousepad.echo\",\"kdeconnect.presenter\",\"kdeconnect.mpris.request\"],\"outgoingCapabilities\":[\"kdeconnect.ping\",\"kdeconnect.clipboard\",\"kdeconnect.clipboard.connect\",\"kdeconnect.notification\",\"kdeconnect.notification.request\",\"kdeconnect.notification.reply\",\"kdeconnect.battery\",\"kdeconnect.share.request\",\"kdeconnect.findmyphone.request\",\"kdeconnect.mpris.request\",\"kdeconnect.mpris\",\"kdeconnect.systemvolume.request\",\"kdeconnect.systemvolume\",\"kdeconnect.sms.request\",\"kdeconnect.sms.request_conversations\",\"kdeconnect.sms.request_conversation\",\"kdeconnect.sms.request_attachment\",\"kdeconnect.contacts.request_all_uids_timestamps\",\"kdeconnect.contacts.request_vcards_by_uid\",\"kdeconnect.telephony.request_mute\",\"kdeconnect.sftp.request\",\"kdeconnect.runcommand\",\"kdeconnect.runcommand.output\",\"kdeconnect.lock.request\",\"kdeconnect.mousepad.keyboardstate\",\"kdeconnect.mousepad.echo\"]"
+priv const IDENTITY_EXTRA: str = "\"incomingCapabilities\":[\"kdeconnect.ping\",\"kdeconnect.clipboard\",\"kdeconnect.clipboard.connect\",\"kdeconnect.notification\",\"kdeconnect.notification.request\",\"kdeconnect.notification.reply\",\"kdeconnect.battery\",\"kdeconnect.connectivity_report\",\"kdeconnect.telephony\",\"kdeconnect.share.request\",\"kdeconnect.share.request.update\",\"kdeconnect.findmyphone.request\",\"kdeconnect.sms.messages\",\"kdeconnect.sms.attachment_file\",\"kdeconnect.mpris\",\"kdeconnect.contacts.response_uids_timestamps\",\"kdeconnect.contacts.response_vcards\",\"kdeconnect.sftp\",\"kdeconnect.runcommand\",\"kdeconnect.runcommand.request\",\"kdeconnect.lock\",\"kdeconnect.systemvolume\",\"kdeconnect.systemvolume.request\",\"kdeconnect.mousepad.request\",\"kdeconnect.mousepad.keyboardstate\",\"kdeconnect.mousepad.echo\",\"kdeconnect.presenter\",\"kdeconnect.mpris.request\"],\"outgoingCapabilities\":[\"kdeconnect.lock\",\"kdeconnect.ping\",\"kdeconnect.clipboard\",\"kdeconnect.clipboard.connect\",\"kdeconnect.notification\",\"kdeconnect.notification.request\",\"kdeconnect.notification.reply\",\"kdeconnect.battery\",\"kdeconnect.share.request\",\"kdeconnect.findmyphone.request\",\"kdeconnect.mpris.request\",\"kdeconnect.mpris\",\"kdeconnect.systemvolume.request\",\"kdeconnect.systemvolume\",\"kdeconnect.sms.request\",\"kdeconnect.sms.request_conversations\",\"kdeconnect.sms.request_conversation\",\"kdeconnect.sms.request_attachment\",\"kdeconnect.contacts.request_all_uids_timestamps\",\"kdeconnect.contacts.request_vcards_by_uid\",\"kdeconnect.telephony.request_mute\",\"kdeconnect.sftp.request\",\"kdeconnect.runcommand\",\"kdeconnect.runcommand.output\",\"kdeconnect.lock.request\",\"kdeconnect.mousepad.keyboardstate\",\"kdeconnect.mousepad.echo\"]"
 
 priv fn read_file(path: str) -> str needs { std.sys.Fs } {
     try { std.sys.Fs.read_text(path)? } catch {
@@ -375,7 +375,7 @@ priv fn clear_presence_state(home: str) needs { btether.Kdc, std.sys.Fs } {
         if t >= l.len { continue }
         let k: str = l[0..t]
         let is_media: bool = k.starts_with("media")
-        let is_presence: bool = k == "battery" || k == "signal" || k == "locked" || k == "call" || k == "phone_sinks"
+        let is_presence: bool = k == "battery" || k == "signal" || k == "locked" || k == "call" || k == "phone_sinks" || k == "peer_incoming_caps" || k == "peer_outgoing_caps"
         if is_media || is_presence { continue }
         out = "$out$l\n"
     }
@@ -485,6 +485,38 @@ priv fn add_transfer(home: str, direction: str, name: str, size: str, status: st
     let path: str = "$home/.cache/btether/transfers.tsv"
     let line: str = "$ts	$direction	${tsv_clean(name)}	${tsv_clean(size)}	${tsv_clean(status)}\n"
     let _ = Kdc.append_file(path, line)
+}
+
+priv fn ui_alert(home: str, title: str, body: str) needs { btether.Kdc, std.sys.Clock, std.sys.Fs } {
+    let ts: u64 = std.sys.Clock.now() / 1_000_000u64
+    let line: str = "$ts\t${tsv_clean(title)}\t${tsv_clean(body)}\n"
+    let _ = Kdc.append_file("$home/.cache/btether/alerts.tsv", line)
+}
+
+priv fn csv_has(csv: str, item: str) -> bool {
+    if csv.is_empty() { return false }
+    let wrapped: str = ",$csv,"
+    let needle: str = ",$item,"
+    try { let _ = wrapped.find(needle)?; true } catch { NotFound { .. } => false }
+}
+
+priv fn caps_join(v: std.json.Value, key: str) -> str {
+    let out: str = ""
+    if vget(v, "body") is .Some(b) {
+        if vget(b, key) is .Some(cv) {
+            match cv {
+                .List { items } => {
+                    for i in 0..items.len() {
+                        let n: str = vstr(items.get(i)) ?? ""
+                        if n.is_empty() { continue }
+                        if out.is_empty() { out = tsv_clean(n) } else { out = "$out,${tsv_clean(n)}" }
+                    }
+                },
+                _ => {}
+            }
+        }
+    }
+    out
 }
 
 priv fn default_commands() -> str {
@@ -760,16 +792,30 @@ priv fn handle_packet(v: std.json.Value, device_name: str, peer_id: str, peer_ip
             let msg: str = pkt_body_str(v, "message") ?? ""
             log_line("ping (${msg.len} bytes)")
             if !msg.is_empty() {
-                let title: str = "btether ping"
-                let _ = Kdc.notify(title, msg)
+                ui_alert(home, "btether ping", msg)
             }
         } else if kind == "kdeconnect.clipboard" || kind == "kdeconnect.clipboard.connect" {
             let content: str = pkt_body_str(v, "content") ?? ""
-            if !content.is_empty() {
-                let _ = Kdc.pb_accept(content)
-                log_line("clipboard <- phone (${content.len} bytes)")
+            let is_connect: bool = kind == "kdeconnect.clipboard.connect"
+            let local_ts: i64 = std.num.parse_i64(state_get(home, "clip_local_ts")) ?? 0i64
+            let now_ms: u64 = std.sys.Clock.now() / 1_000_000u64
+            let pkt_ts: i64 = if is_connect { std.num.parse_i64(pkt_body_scalar_str(v, "timestamp") ?? "0") ?? 0i64 } else { now_ms.to_i64() }
+            if is_connect && (pkt_ts <= 0i64 || pkt_ts < local_ts) {
+                log_line("clipboard.connect ignored (ts=$pkt_ts local=$local_ts)")
+            } else if !content.is_empty() {
+                let prc: i32 = Kdc.pb_accept(content)
+                if prc < 0i32 {
+                    let _ = Kdc.set_clipboard(content)
+                    log_line("clipboard <- phone (${content.len} bytes, pbcopy fallback)")
+                } else if prc > 0i32 {
+                    log_line("clipboard <- phone (${content.len} bytes)")
+                } else {
+                    log_line("clipboard <- phone (already current)")
+                }
+                state_set_changed(home, "clip_local_ts", std.text.show(pkt_ts))
             } else if pkt_body_has(v, "content") {
                 let _ = Kdc.pb_clear()
+                state_set_changed(home, "clip_local_ts", std.text.show(pkt_ts))
                 log_line("clipboard cleared by phone")
             }
         } else if kind == "kdeconnect.notification" {
@@ -796,7 +842,7 @@ priv fn handle_packet(v: std.json.Value, device_name: str, peer_id: str, peer_ip
             } else {
                 log_line("notification [$app] (${body.len} bytes)")
                 if !body.is_empty() {
-                    let _ = Kdc.notify(app, body)
+                    ui_alert(home, app, body)
                 }
             }
         } else if kind == "kdeconnect.battery" {
@@ -846,7 +892,7 @@ priv fn handle_packet(v: std.json.Value, device_name: str, peer_id: str, peer_ip
                         log_line("incoming sms attachment '$clean' ($size bytes)")
                         let rc: i64 = Kdc.payload_fetch(peer_ip, port.to_i32(), size, dest, peer_fp)
                         if rc == size {
-                            let _ = Kdc.notify("SMS attachment", clean)
+                            ui_alert(home, "SMS attachment", clean)
                             log_line("sms attachment saved ($rc bytes)")
                             add_transfer(home, "attachment", clean, std.text.show(rc), "saved")
                         } else {
@@ -1120,29 +1166,33 @@ priv fn handle_packet(v: std.json.Value, device_name: str, peer_id: str, peer_ip
                 log_line("telephony event: ringing")
                 state_set(home, "call", "ringing")
                 let sub: str = if !cname.is_empty() && !num.is_empty() { "$num — Incoming call" } else { "Incoming call" }
-                let _ = Kdc.notify(who, sub)
+                ui_alert(home, who, sub)
             } else if ev == "missedCall" {
                 log_line("telephony event: missedCall")
                 state_set(home, "call", "missed")
                 let sub: str = if !cname.is_empty() && !num.is_empty() { "$num — Missed call" } else { "Missed call" }
-                let _ = Kdc.notify(who, sub)
+                ui_alert(home, who, sub)
             } else if ev == "talking" {
                 log_line("telephony event: talking")
                 state_set(home, "call", "talking")
-                let _ = Kdc.notify(who, "Call in progress")
+                ui_alert(home, who, "Call in progress")
             } else if ev == "sms" {
                 log_line("telephony event: sms")
-                let _ = Kdc.notify("Message from $who", msg)
+                ui_alert(home, "Message from $who", msg)
             } else {
                 log_line("telephony event: $ev")
             }
         } else if kind == "kdeconnect.share.request" {
             if pkt_body_str(v, "text") is .Some(t) {
                 log_line("share text (${t.len} bytes)")
-                let _ = Kdc.notify("shared from $device_name", t)
+                let src: str = state_get(home, "peer_name")
+                let who: str = if src.is_empty() { "phone" } else { src }
+                ui_alert(home, "Shared from $who", t)
             } else if pkt_body_str(v, "url") is .Some(u) {
                 log_line("share url (${u.len} bytes)")
-                let _ = Kdc.notify("shared link from $device_name", u)
+                let src: str = state_get(home, "peer_name")
+                let who: str = if src.is_empty() { "phone" } else { src }
+                ui_alert(home, "Shared link from $who", u)
             } else if pkt_body_str(v, "filename") is .Some(f) {
                 let port_opt: Option<str> = if vget(v, "payloadTransferInfo") is .Some(pt) {
                     if vget(pt, "port") is .Some(pv) { vnumstr(pv) } else { .None }
@@ -1159,7 +1209,7 @@ priv fn handle_packet(v: std.json.Value, device_name: str, peer_id: str, peer_ip
                         if rc == size {
                             log_line("file saved: $dest ($rc bytes)")
                             add_transfer(home, "incoming", clean, std.text.show(rc), "saved")
-                            let _ = Kdc.notify("File received", clean)
+                            ui_alert(home, "File received", clean)
                         } else {
                             log_line("incoming file failed (rc=$rc expected=$size)")
                             add_transfer(home, "incoming", clean, std.text.show(size), "failed")
@@ -1284,7 +1334,11 @@ priv fn handle_packet(v: std.json.Value, device_name: str, peer_id: str, peer_ip
                 return
             }
             state_set_changed(home, "peer_name", tsv_clean(name))
-            log_line("peer identity: $name ($did)")
+            let inc_caps: str = caps_join(v, "incomingCapabilities")
+            if !inc_caps.is_empty() { state_set_changed(home, "peer_incoming_caps", inc_caps) }
+            let out_caps: str = caps_join(v, "outgoingCapabilities")
+            if !out_caps.is_empty() { state_set_changed(home, "peer_outgoing_caps", out_caps) }
+            log_line("peer identity: $name ($did) caps=${inc_caps.len} bytes")
         } else {
             log_line("packet: $kind")
         }
@@ -1325,7 +1379,6 @@ priv fn send_connect_burst(active: i32, full_id: str, home: str) needs { btether
     let _ = Kdc.conn_send(active, mk_mac_sink_list())
     let _ = Kdc.conn_send(active, mk_runcommand_config(home))
     let _ = Kdc.conn_send(active, mk_body_packet("kdeconnect.mousepad.keyboardstate", "{\"state\":true}"))
-    let _ = Kdc.conn_send(active, mk_body_packet("kdeconnect.lock.request", "{\"requestLocked\":true}"))
 }
 
 priv fn run_daemon(peer_id_cfg: str, peer_fp_cfg: str, peer_ip_cfg: str, device_name_cfg: str, device_id_cfg: str) -> u8 needs { btether.Kdc, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
@@ -1514,6 +1567,8 @@ priv fn run_daemon(peer_id_cfg: str, peer_fp_cfg: str, peer_ip_cfg: str, device_
             let content: str = std.text.from_utf8_lossy(cbuf[0..cbn.to_u64()]).clone()
             if active >= 0i32 {
                 let _ = Kdc.conn_send(active, mk_str_body_packet("kdeconnect.clipboard", "content", content))
+                let lts: u64 = std.sys.Clock.now() / 1_000_000u64
+                state_set_changed(home, "clip_local_ts", std.text.show(lts))
                 log_line("clipboard -> phone (${content.len} bytes)")
             }
         }
@@ -1671,6 +1726,21 @@ priv fn run_daemon(peer_id_cfg: str, peer_fp_cfg: str, peer_ip_cfg: str, device_
                         if t < l.len && l[0..t] == tid { out = "$out$l\n" }
                     }
                     out
+                } else if cmd == "alerts" {
+                    read_file("$home/.cache/btether/alerts.tsv")
+                } else if cmd == "clearalerts" {
+                    let ack: i64 = std.num.parse_i64(arg.trim()) ?? 9223372036854775807i64
+                    let cur: str = read_file("$home/.cache/btether/alerts.tsv")
+                    let out: str = ""
+                    for l in cur.lines() {
+                        if l.is_empty() { continue }
+                        let t: u64 = try { l.find("\t")? } catch { NotFound { .. } => l.len }
+                        let id_s: str = if t < l.len { l[0..t].clone() } else { l.clone() }
+                        let id_v: i64 = std.num.parse_i64(id_s) ?? 0i64
+                        if id_v > ack { out = "$out$l\n" }
+                    }
+                    let _ = Kdc.write_file("$home/.cache/btether/alerts.tsv", out)
+                    "ok\n"
                 } else if cmd == "state" {
                     let cur: str = read_file("$home/.cache/btether/state.tsv")
                     let out: str = ""
@@ -1697,9 +1767,15 @@ priv fn run_daemon(peer_id_cfg: str, peer_fp_cfg: str, peer_ip_cfg: str, device_
                     if v.is_empty() { "" } else { "$v\n" }
                 } else if cmd == "lock" {
                     if active < 0i32 { "no device connected\n" } else {
-                        let _ = Kdc.conn_send(active, mk_body_packet("kdeconnect.lock.request", "{\"setLocked\":true}"))
-                        log_line("lock requested")
-                        "locked phone\n"
+                        let caps: str = state_get(home, "peer_incoming_caps")
+                        if !csv_has(caps, "kdeconnect.lock.request") {
+                            log_line("lock not supported by phone (capability absent)")
+                            "this phone does not support remote lock\n"
+                        } else {
+                            let _ = Kdc.conn_send(active, mk_body_packet("kdeconnect.lock.request", "{\"setLocked\":true}"))
+                            log_line("lock requested")
+                            "lock request sent\n"
+                        }
                     }
                 } else if cmd == "mute" {
                     if active < 0i32 { "no device connected\n" } else {

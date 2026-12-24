@@ -178,7 +178,16 @@ final class DaemonModel: ObservableObject {
     @Published var mediaArt: NSImage? = nil
     @Published var sendingFile: String? = nil
     @Published var lastMessage: String? = nil
-    @Published var selectedSection: AppSection = .overview
+    @Published var selectedSection: AppSection = .overview {
+        didSet {
+            guard oldValue != selectedSection else { return }
+            stateLock.lock()
+            _activeSection = selectedSection
+            if _windowVisible { _forceHeavyRefresh = true }
+            stateLock.unlock()
+            if isWindowVisible { refreshSoon() }
+        }
+    }
     @Published var messagesLoaded: Bool = false
 
     // MARK: Computed status
@@ -234,7 +243,15 @@ final class DaemonModel: ObservableObject {
 
     var menuBarSymbol: String {
         if !daemonUp { return "exclamationmark.triangle" }
-        return connected ? "iphone.gen3" : "iphone.slash"
+        return connected ? "antenna.radiowaves.left.and.right" : "iphone.slash"
+    }
+
+    var incomingCaps: [String] {
+        (state["peer_incoming_caps"] ?? "").split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+    }
+
+    var supportsLock: Bool {
+        incomingCaps.contains("kdeconnect.lock.request")
     }
 
     // MARK: Private
@@ -250,7 +267,80 @@ final class DaemonModel: ObservableObject {
     private var historyRequested: Set<String> = []
     private var contactIndex: [Contact] = []
 
+    // Access to these is guarded by `stateLock` because polling runs on `pollQueue`.
+    private let stateLock = NSLock()
+    private var _windowVisible = false
+    private var _activeSection: AppSection = .overview
+    private var _forceHeavyRefresh = false
+
     private init() {}
+
+    var isWindowVisible: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _windowVisible
+    }
+
+    private func pollingSnapshot() -> (visible: Bool, section: AppSection, force: Bool) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return (_windowVisible, _activeSection, _forceHeavyRefresh)
+    }
+
+    private func clearForceHeavyRefresh() {
+        stateLock.lock()
+        _forceHeavyRefresh = false
+        stateLock.unlock()
+    }
+
+    // MARK: Window visibility lifecycle
+
+    func setWindowVisible(_ visible: Bool) {
+        if visible { windowDidOpen() } else { windowDidClose() }
+    }
+
+    /// Called when the main window is created or shown. Force a full heavy-data
+    /// refresh so every section has current data immediately.
+    func windowDidOpen() {
+        stateLock.lock()
+        _windowVisible = true
+        _forceHeavyRefresh = true
+        stateLock.unlock()
+        refreshSoon()
+    }
+
+    /// Called when the main window is closed/released. Drops every heavy cache
+    /// so the menu-bar-only app stays small in memory. Polling continues for
+    /// status/state/media art/alerts only.
+    func windowDidClose() {
+        stateLock.lock()
+        _windowVisible = false
+        _forceHeavyRefresh = false
+        stateLock.unlock()
+
+        let clearCaches = {
+            self.contacts = []
+            self.threads = []
+            self.notifications = []
+            self.transfers = []
+            self.runLog = []
+            self.commands = []
+            self.sinks = []
+            self.messagesByThread = [:]
+            self.messagesLoaded = false
+            self.historyRequested.removeAll()
+        }
+        if Thread.isMainThread {
+            clearCaches()
+        } else {
+            DispatchQueue.main.async(execute: clearCaches)
+        }
+        // contactIndex is only touched on pollQueue; clear it there so the
+        // serialization with pollOnce stays intact.
+        pollQueue.async { [weak self] in
+            self?.contactIndex = []
+        }
+    }
 
     // MARK: Polling
 
@@ -277,6 +367,10 @@ final class DaemonModel: ObservableObject {
         polling = true
         defer { polling = false }
         tick += 1
+
+        // Drain pending alerts about every 1.8s (cheap; needed even while the
+        // window is hidden).
+        if tick % 2 == 1 { pollAlerts() }
 
         guard let statusRaw = DaemonClient.request("status", timeout: 1.4) else {
             failedStatusTicks += 1
@@ -319,43 +413,48 @@ final class DaemonModel: ObservableObject {
             DispatchQueue.main.async { self.mediaArt = image }
         }
 
-        // Medium-frequency data
+        // Heavy data is only polled while the main window is open. When it is
+        // closed the app runs menu-bar-only and just keeps status/state/media/alerts.
+        let snap = pollingSnapshot()
+        let windowVisible = snap.visible
+        let activeSection = snap.section
+        let force = snap.force
+
         var newNotifs: [PhoneNotification]? = nil
         var newThreads: [SMSThread]? = nil
         var newTransfers: [TransferItem]? = nil
         var newRunLog: [RunLogEntry]? = nil
         var newSinks: [PhoneSink]? = nil
+        var newContacts: [Contact]? = nil
+        var newCommands: [RemoteCommand]? = nil
+        var newAbout: [String: String]? = nil
 
-        if tick % 2 == 1 {
-            newNotifs = Self.parseNotifications(DaemonClient.request("notifs", timeout: 1.4) ?? "")
-            newTransfers = Self.parseTransfers(DaemonClient.request("transfers", timeout: 1.4) ?? "")
-            newRunLog = Self.parseRunLog(DaemonClient.request("runlog", timeout: 1.4) ?? "")
-            newSinks = Self.parseSinks(DaemonClient.request("sinks", timeout: 1.4) ?? "")
-        }
-        if tick % 2 == 0 || !isConnected {
-            let threadsRaw = DaemonClient.request("threads", timeout: 1.4) ?? ""
-            newThreads = Self.parseThreads(threadsRaw, contacts: contactIndex)
-        }
-        if tick % 4 == 0 || (isConnected && !lastConnectedForPoll) {
-            let contactsRaw = DaemonClient.request("contacts", timeout: 1.4) ?? ""
-            let parsedContacts = Self.parseContacts(contactsRaw)
-            contactIndex = parsedContacts
-            DispatchQueue.main.async {
-                if self.contacts != parsedContacts { self.contacts = parsedContacts }
+        if windowVisible {
+            if tick % 2 == 1 || force {
+                newNotifs = Self.parseNotifications(DaemonClient.request("notifs", timeout: 1.4) ?? "")
+                newTransfers = Self.parseTransfers(DaemonClient.request("transfers", timeout: 1.4) ?? "")
+                newRunLog = Self.parseRunLog(DaemonClient.request("runlog", timeout: 1.4) ?? "")
+                newSinks = Self.parseSinks(DaemonClient.request("sinks", timeout: 1.4) ?? "")
             }
-            if let threadsRaw = DaemonClient.request("threads", timeout: 1.4), !threadsRaw.isEmpty {
-                newThreads = Self.parseThreads(threadsRaw, contacts: parsedContacts)
+            if tick % 2 == 0 || !isConnected || force || activeSection == .messages {
+                let threadsRaw = DaemonClient.request("threads", timeout: 1.4) ?? ""
+                newThreads = Self.parseThreads(threadsRaw, contacts: contactIndex)
             }
-            let cmdsRaw = DaemonClient.request("commands", timeout: 1.4) ?? ""
-            let parsedCmds = Self.parseCommands(cmdsRaw)
-            DispatchQueue.main.async {
-                if self.commands != parsedCmds { self.commands = parsedCmds }
+            if tick % 4 == 0 || (isConnected && !lastConnectedForPoll) || force
+                || activeSection == .commands || activeSection == .settings {
+                let contactsRaw = DaemonClient.request("contacts", timeout: 1.4) ?? ""
+                let parsedContacts = Self.parseContacts(contactsRaw)
+                contactIndex = parsedContacts
+                newContacts = parsedContacts
+                if let threadsRaw = DaemonClient.request("threads", timeout: 1.4), !threadsRaw.isEmpty {
+                    newThreads = Self.parseThreads(threadsRaw, contacts: parsedContacts)
+                }
+                let cmdsRaw = DaemonClient.request("commands", timeout: 1.4) ?? ""
+                newCommands = Self.parseCommands(cmdsRaw)
+                let aboutRaw = DaemonClient.request("about", timeout: 1.4) ?? ""
+                newAbout = Self.parseKV(aboutRaw)
             }
-            let aboutRaw = DaemonClient.request("about", timeout: 1.4) ?? ""
-            let parsedAbout = Self.parseKV(aboutRaw)
-            DispatchQueue.main.async {
-                if self.about != parsedAbout { self.about = parsedAbout }
-            }
+            clearForceHeavyRefresh()
         }
 
         lastConnectedForPoll = isConnected
@@ -365,12 +464,51 @@ final class DaemonModel: ObservableObject {
             self.connected = isConnected
             self.peerIP = ip
             if self.state != stateKV { self.state = stateKV }
+
+            // Ignore heavy results if the window was closed while the poll was in flight.
+            guard self.isWindowVisible else { return }
+            if let c = newContacts, c != self.contacts { self.contacts = c }
             if let n = newNotifs, n != self.notifications { self.notifications = n }
             if let t = newThreads, t != self.threads { self.threads = t }
             if let t = newTransfers, t != self.transfers { self.transfers = t }
             if let l = newRunLog, l != self.runLog { self.runLog = l }
             if let s = newSinks, s != self.sinks { self.sinks = s }
+            if let cmd = newCommands, cmd != self.commands { self.commands = cmd }
+            if let a = newAbout, a != self.about { self.about = a }
         }
+    }
+
+    // MARK: Native alerts polling
+
+    private func pollAlerts() {
+        guard NotificationsBridge.shared.resolved else { return }
+        guard let raw = DaemonClient.request("alerts", timeout: 0.6) else { return }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || trimmed == "none" { return }
+
+        var seen = Set<String>()
+        let lines = trimmed.split(separator: "\n", omittingEmptySubsequences: true)
+        for lineSub in lines {
+            let line = String(lineSub)
+            if line == "none" { continue }
+            let parts = line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
+            guard parts.count >= 2 else { continue }
+            let alertId = parts[0].trimmingCharacters(in: .whitespacesAndNewlines)
+            let title = parts[1].trimmingCharacters(in: .whitespacesAndNewlines)
+            let body: String
+            if parts.count > 2 {
+                body = parts[2...].joined(separator: " ")
+            } else {
+                body = ""
+            }
+            if title.isEmpty && body.isEmpty { continue }
+            let key = alertId + "\u{1F}" + title + "\u{1F}" + body
+            if !seen.insert(key).inserted { continue }
+            NotificationsBridge.shared.post(title: title.isEmpty ? "btether" : title, body: body)
+        }
+
+        // The daemon queues alerts until acknowledged; clear once drained.
+        _ = DaemonClient.request("clearalerts", timeout: 0.6)
     }
 
     // MARK: Parsers
@@ -603,6 +741,8 @@ final class DaemonModel: ObservableObject {
             let raw = DaemonClient.request("smsget\t\(threadId)", timeout: 2.0) ?? ""
             let lines = Self.parseMessages(raw, contacts: [])
             DispatchQueue.main.async {
+                // Window may have closed while the request was in flight.
+                guard self.isWindowVisible else { return }
                 var copy = self.messagesByThread
                 copy[threadId] = lines
                 self.messagesByThread = copy
@@ -619,6 +759,7 @@ final class DaemonModel: ObservableObject {
         let msg = safe(text)
         let optimistic = SMSLine(tid: threadId, address: address, dateMs: Int64(Date().timeIntervalSince1970 * 1000), type: 2, body: text)
         perform("sms\t\(addr)\t\(msg)", timeout: 5.0) { resp in
+            guard self.isWindowVisible else { return }
             if let r = resp, r.hasPrefix("sent") {
                 var copy = self.messagesByThread
                 var list = copy[threadId] ?? []

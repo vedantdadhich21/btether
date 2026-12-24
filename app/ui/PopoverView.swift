@@ -110,7 +110,9 @@ struct MenuBarPopover: View {
 
                 HStack(spacing: 4) {
                     GlassCircleButton(title: "Find", systemImage: "speaker.wave.3.fill") { model.ring() }
-                    GlassCircleButton(title: "Lock", systemImage: "lock.fill") { model.lockPhone() }
+                    if model.supportsLock {
+                        GlassCircleButton(title: "Lock", systemImage: "lock.fill") { model.lockPhone() }
+                    }
                     GlassCircleButton(title: "Clipboard", systemImage: "doc.on.clipboard") { model.sendClipboard() }
                     GlassCircleButton(title: "Send Files", systemImage: "arrow.up.doc") { chooseFiles() }
                 }

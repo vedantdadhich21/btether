@@ -164,7 +164,9 @@ struct OverviewPane: View {
                     GlassCircleButton(title: "Find", systemImage: "speaker.wave.3.fill") { model.ring() }
                     GlassCircleButton(title: "Clipboard", systemImage: "doc.on.clipboard") { model.sendClipboard() }
                     GlassCircleButton(title: "Send Files", systemImage: "arrow.up.doc") { chooseFiles() }
-                    GlassCircleButton(title: "Lock", systemImage: "lock.fill") { model.lockPhone() }
+                    if model.supportsLock {
+                        GlassCircleButton(title: "Lock", systemImage: "lock.fill") { model.lockPhone() }
+                    }
                     GlassCircleButton(title: "Mute", systemImage: "speaker.slash.fill") { model.muteRinger() }
                 }
             }
@@ -237,8 +239,10 @@ struct OverviewPane: View {
             QuickActionTile(title: "Find Phone", subtitle: "Ring at full volume", systemImage: "speaker.wave.3.fill", tint: Theme.accent) {
                 model.ring()
             }
-            QuickActionTile(title: "Lock Phone", subtitle: "Lock it now", systemImage: "lock.fill", tint: Theme.accent) {
-                model.lockPhone()
+            if model.supportsLock {
+                QuickActionTile(title: "Lock Phone", subtitle: "Lock it now", systemImage: "lock.fill", tint: Theme.accent) {
+                    model.lockPhone()
+                }
             }
             QuickActionTile(title: "Mute Ringer", subtitle: "Silence incoming call", systemImage: "speaker.slash.fill", tint: Theme.warning) {
                 model.muteRinger()

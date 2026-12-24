@@ -1,7 +1,7 @@
 import SwiftUI
 import AppKit
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     static weak var shared: AppDelegate?
 
     var window: NSWindow?
@@ -56,7 +56,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func showMainWindow() {
-        NSApp.setActivationPolicy(.regular)
+        if NSApp.activationPolicy() != .regular {
+            NSApp.setActivationPolicy(.regular)
+        }
         if window == nil {
             let root = MainWindowView().environmentObject(DaemonModel.shared)
             let hosting = NSHostingController(rootView: root)
@@ -70,23 +72,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             w.title = "btether"
             w.minSize = NSSize(width: 900, height: 580)
             w.isReleasedWhenClosed = false
+            w.delegate = self
             w.toolbarStyle = .unified
             w.collectionBehavior = [.fullScreenPrimary]
             w.center()
             window = w
         }
+        DaemonModel.shared.windowDidOpen()
         NSApp.activate(ignoringOtherApps: true)
+        if window?.isMiniaturized == true {
+            window?.deminiaturize(nil)
+        }
         window?.makeKeyAndOrderFront(nil)
-        window?.orderFrontRegardless()
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         AppDelegate.shared = self
+        // Menu-bar-only accessory app: no Dock icon and no window until requested.
+        NSApp.setActivationPolicy(.accessory)
+        if let iconPath = Bundle.main.path(forResource: "AppIcon", ofType: "icns"), let icon = NSImage(contentsOfFile: iconPath) {
+            NSApp.applicationIconImage = icon
+        }
+        NotificationsBridge.shared.configure()
         ensureDaemon()
         DaemonModel.shared.startPolling()
-        if !CommandLine.arguments.contains("--background") {
-            showMainWindow()
-        }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -94,8 +103,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        showMainWindow()
+        if !flag {
+            showMainWindow()
+        }
         return true
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        guard let closing = notification.object as? NSWindow, closing === window else { return }
+        closing.delegate = nil
+        // Drop the window (and its SwiftUI hosting hierarchy) so closing the
+        // window actually frees memory; reopen lazily via the menu-bar popover.
+        window = nil
+        NSApp.setActivationPolicy(.accessory)
+        DaemonModel.shared.windowDidClose()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
