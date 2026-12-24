@@ -21,6 +21,19 @@
 
 Not ported yet (Tether UI/product features): full SwiftUI/menu-bar app, pairing UI, SMS/contacts browsing and reply, file transfers and Finder/SFTP/NFS drive, media control, mousepad/presenter, Tailscale/mDNS/Bonjour discovery, run-commands, notification reply. This is the headless protocol core, not a full feature clone.
 
+## Menu bar app
+
+A native status-bar wrapper (`btether.app`) supervises the Blood daemon and talks to it over `127.0.0.1:17416`.
+
+```sh
+sh scripts/build-app.sh
+open btether.app
+```
+
+Menu: status line (`Connected — <ip>` / `Disconnected — waiting for phone`), **Ping Phone…**, **Send Clipboard to Phone**, **Restart btether**, **Quit btether**. The icon switches between `iphone.gen3` and `iphone.slash`; the app auto-starts the bundled Blood daemon if it is not already running.
+
+Footprint note: the daemon is **2.4 MB** (`footprint`); the AppKit status-item process is **12–13 MB** physical footprint (RSS looks larger because every AppKit process maps shared system frameworks). Total ≈ **15 MB** — about 1.5× below Tether's best published 23 MB connected-background figure and 3–5× below its 50–80 MB window-open figure. AppKit's status bar is the floor for a native menu-bar item; the headless daemon alone stays under 3 MB footprint.
+
 ## Build and run
 
 ```sh

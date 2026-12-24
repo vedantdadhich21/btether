@@ -11,3 +11,4 @@
 tests/mock_key.pem
 tests/mock_cert.pem
 tests/mock.env
+/btether.app
