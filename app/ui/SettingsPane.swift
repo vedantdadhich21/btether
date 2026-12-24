@@ -3,6 +3,7 @@ import AppKit
 
 struct SettingsPane: View {
     @EnvironmentObject var model: DaemonModel
+    @State private var adbStatus: String = ""
 
     private var deviceName: String { model.about["device_name"] ?? "Mac" }
     private var deviceID: String { model.about["device_id"] ?? "—" }
@@ -110,8 +111,26 @@ struct SettingsPane: View {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(alignment: .top, spacing: 9) {
                         Image(systemName: "doc.on.clipboard").foregroundStyle(Theme.accent).frame(width: 18)
-                        Text("Android 10+ blocks background clipboard reads. Mac → phone copies sync automatically; to send a phone copy to the Mac, tap Send Clipboard in KDE Connect's notification or Quick Settings tile.")
-                            .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("Android 10+ blocks background clipboard reads. Mac → phone copies sync automatically; phone → Mac needs either Send Clipboard in KDE Connect's notification / Quick Settings tile, or the one-time adb workaround below for true automatic sync.")
+                                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                            HStack(spacing: 8) {
+                                Button("Run ADB Auto-Sync Setup") { runAdbSetup() }
+                                    .buttonStyle(PillButtonStyle(prominent: true))
+                                Button("Copy Commands") {
+                                    model.copyText("adb -d shell pm grant org.kde.kdeconnect_tp android.permission.READ_LOGS\nadb -d shell appops set org.kde.kdeconnect_tp SYSTEM_ALERT_WINDOW allow\nadb -d shell am force-stop org.kde.kdeconnect_tp")
+                                }
+                                .buttonStyle(PillButtonStyle())
+                            }
+                            if !adbStatus.isEmpty {
+                                Text(adbStatus)
+                                    .font(.caption.monospaced())
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Text("Requires USB debugging / wireless adb authorized once on the phone.")
+                                .font(.caption2).foregroundStyle(.secondary)
+                        }
                     }
                     HStack(alignment: .top, spacing: 9) {
                         Image(systemName: "lock.fill").foregroundStyle(model.supportsLock ? Theme.accent : .secondary).frame(width: 18)
@@ -187,6 +206,35 @@ struct SettingsPane: View {
                     }
                     Spacer()
                 }
+            }
+        }
+    }
+
+    private func runAdbSetup() {
+        adbStatus = "Running adb…"
+        let cmd = "export PATH=/opt/homebrew/bin:/usr/local/bin:$PATH; adb devices; adb -d shell pm grant org.kde.kdeconnect_tp android.permission.READ_LOGS && adb -d shell appops set org.kde.kdeconnect_tp SYSTEM_ALERT_WINDOW allow && adb -d shell am force-stop org.kde.kdeconnect_tp"
+        DispatchQueue.global(qos: .userInitiated).async {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/bin/sh")
+            p.arguments = ["-c", cmd]
+            let pipe = Pipe()
+            p.standardOutput = pipe
+            p.standardError = pipe
+            do {
+                try p.run()
+                p.waitUntilExit()
+                let data = pipe.fileHandleForReading.readDataToEndOfFile()
+                let out = String(data: data, encoding: .utf8) ?? ""
+                let trimmed = out.trimmingCharacters(in: .whitespacesAndNewlines)
+                DispatchQueue.main.async {
+                    if p.terminationStatus == 0 {
+                        adbStatus = "Granted. KDE Connect restarted — phone → Mac clipboard sync is now automatic.\n" + String(trimmed.suffix(200))
+                    } else {
+                        adbStatus = "adb failed (is USB debugging enabled and the phone authorized?):\n" + String(trimmed.suffix(240))
+                    }
+                }
+            } catch {
+                DispatchQueue.main.async { adbStatus = "Could not run adb: \(error.localizedDescription)" }
             }
         }
     }

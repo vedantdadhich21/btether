@@ -15,6 +15,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <pthread.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -22,6 +23,7 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <Security/SecureTransport.h>
 #import <Cocoa/Cocoa.h>
+#import <UserNotifications/UserNotifications.h>
 #include <Security/Security.h>
 #include <CoreAudio/CoreAudio.h>
 #include <AudioToolbox/AudioToolbox.h>
@@ -814,16 +816,22 @@ static int bt_fp_eq(const char *a, const char *b) {
 
 static int bt_ssl_write_all(SSLContextRef ctx, int fd, const uint8_t *buf, size_t len) {
     size_t off = 0;
+    CFAbsoluteTime start = CFAbsoluteTimeGetCurrent();
     while (off < len) {
+        if (CFAbsoluteTimeGetCurrent() - start > 60.0) return -1;
         size_t w = 0;
         OSStatus st = SSLWrite(ctx, buf + off, len - off, &w);
         off += w;
         if (st == errSSLWouldBlock) {
-            if (bt_wait_io(fd, POLLOUT, 500) == 0 && w == 0) return -1;
+            bt_wait_io(fd, POLLOUT, 200);
             continue;
         }
         if (st != noErr) return -1;
     }
+    return 0;
+}
+
+static int bt_ssl_flush(SSLContextRef ctx, int fd) {
     for (int i = 0; i < 100; i++) {
         size_t w = 0;
         OSStatus st = SSLWrite(ctx, NULL, 0, &w);
@@ -834,10 +842,10 @@ static int bt_ssl_write_all(SSLContextRef ctx, int fd, const uint8_t *buf, size_
     return 0;
 }
 
-long long bt_payload_serve(const char *path, size_t plen, const char *want_fp, size_t fplen) {
-    if (g_pl_listen_fd < 0) return -1;
+static long long bt_payload_serve_impl(int listen_fd, const char *path, size_t plen, const char *want_fp, size_t fplen) {
+    if (listen_fd < 0) return -1;
     char pbuf[4096], wbuf[256];
-    if (plen >= sizeof(pbuf) || fplen >= sizeof(wbuf)) { close(g_pl_listen_fd); g_pl_listen_fd = -1; return -2; }
+    if (plen >= sizeof(pbuf) || fplen >= sizeof(wbuf)) { close(listen_fd); return -2; }
     memcpy(pbuf, path, plen); pbuf[plen] = 0;
     memcpy(wbuf, want_fp, fplen); wbuf[fplen] = 0;
 
@@ -848,10 +856,10 @@ long long bt_payload_serve(const char *path, size_t plen, const char *want_fp, s
         int remain_ms = (int)((30.0 - (CFAbsoluteTimeGetCurrent() - start)) * 1000.0);
         if (remain_ms < 0) remain_ms = 0;
         struct pollfd pfd;
-        pfd.fd = g_pl_listen_fd; pfd.events = POLLIN; pfd.revents = 0;
+        pfd.fd = listen_fd; pfd.events = POLLIN; pfd.revents = 0;
         int pr = poll(&pfd, 1, remain_ms);
         if (pr <= 0 || !(pfd.revents & POLLIN)) break;
-        int cand = accept(g_pl_listen_fd, NULL, NULL);
+        int cand = accept(listen_fd, NULL, NULL);
         if (cand < 0) continue;
         bt_set_common_opts(cand);
         int flags = fcntl(cand, F_GETFL, 0);
@@ -867,29 +875,33 @@ long long bt_payload_serve(const char *path, size_t plen, const char *want_fp, s
         ctx = cctx;
         break;
     }
-    close(g_pl_listen_fd);
-    g_pl_listen_fd = -1;
+    close(listen_fd);
     if (fd < 0 || !ctx) return -3;
 
+    int sndbuf = 1 << 20;
+    setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
     FILE *f = fopen(pbuf, "rb");
     if (!f) { SSLClose(ctx); CFRelease(ctx); close(fd); return -8; }
     fseek(f, 0, SEEK_END);
     long long fsize = ftell(f);
     fseek(f, 0, SEEK_SET);
     if (fsize < 0) fsize = 0;
-    uint8_t chunk[65536];
+    uint8_t *chunk = (uint8_t *)malloc(262144);
+    if (!chunk) { fclose(f); SSLClose(ctx); CFRelease(ctx); close(fd); return -8; }
     long long sent = 0;
     int failed = 0;
     while (sent < fsize) {
         long long left = fsize - sent;
-        size_t want = left < (long long)sizeof(chunk) ? (size_t)left : sizeof(chunk);
+        size_t want = left < 262144 ? (size_t)left : 262144;
         size_t n = fread(chunk, 1, want, f);
         if (n == 0) { failed = 1; break; }
         if (bt_ssl_write_all(ctx, fd, chunk, n) != 0) { failed = 1; break; }
         sent += (long long)n;
     }
+    free(chunk);
     fclose(f);
-    usleep(150000);
+    if (!failed) failed = bt_ssl_flush(ctx, fd) != 0;
+    usleep(80000);
     SSLClose(ctx);
     shutdown(fd, SHUT_WR);
     struct pollfd endp = { fd, POLLIN, 0 };
@@ -901,6 +913,91 @@ long long bt_payload_serve(const char *path, size_t plen, const char *want_fp, s
     CFRelease(ctx);
     close(fd);
     return failed ? -9 : sent;
+}
+
+long long bt_payload_serve(const char *path, size_t plen, const char *want_fp, size_t fplen) {
+    int lfd = g_pl_listen_fd;
+    g_pl_listen_fd = -1;
+    return bt_payload_serve_impl(lfd, path, plen, want_fp, fplen);
+}
+
+typedef struct {
+    int listen_fd;
+    char *path;
+    size_t plen;
+    char *fp;
+    size_t fplen;
+} BtServeJob;
+
+static void bt_write_xfer_result(long long r, const char *path, size_t plen) {
+    const char *slash = NULL;
+    for (size_t i = 0; i < plen; i++) if (path[i] == '/') slash = path + i + 1;
+    const char *base = slash ? slash : path;
+    size_t blen = (size_t)((path + plen) - base);
+    char clean[256]; size_t o = 0;
+    for (size_t i = 0; i < blen && o + 1 < sizeof(clean); i++) {
+        char c = base[i];
+        clean[o++] = (c == '\t' || c == '\n' || c == '\r') ? ' ' : c;
+    }
+    clean[o] = 0;
+    char line[512];
+    if (r >= 0) snprintf(line, sizeof(line), "sent\t%lld\t%s\n", r, clean);
+    else snprintf(line, sizeof(line), "failed\t%lld\t%s\n", r, clean);
+    const char *home = getenv("HOME"); if (!home) home = "/tmp";
+    char rpath[4096];
+    snprintf(rpath, sizeof(rpath), "%s/.cache/btether/xfer_result", home);
+    int tfd = open(rpath, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (tfd >= 0) {
+        size_t l = strlen(line), off = 0;
+        while (off < l) { ssize_t w = write(tfd, line + off, l - off); if (w <= 0) break; off += (size_t)w; }
+        close(tfd);
+    }
+}
+
+static void *bt_serve_thread(void *argp) {
+    BtServeJob *job = (BtServeJob *)argp;
+    long long r = bt_payload_serve_impl(job->listen_fd, job->path, job->plen, job->fp, job->fplen);
+    bt_write_xfer_result(r, job->path, job->plen);
+    free(job->path);
+    free(job->fp);
+    free(job);
+    return NULL;
+}
+
+int bt_payload_serve_async(const char *path, size_t plen, const char *want_fp, size_t fplen) {
+    if (g_pl_listen_fd < 0) return -1;
+    BtServeJob *job = (BtServeJob *)malloc(sizeof(BtServeJob));
+    if (!job) { close(g_pl_listen_fd); g_pl_listen_fd = -1; return -2; }
+    job->listen_fd = g_pl_listen_fd;
+    g_pl_listen_fd = -1;
+    job->path = (char *)malloc(plen + 1);
+    job->fp = (char *)malloc(fplen + 1);
+    if (!job->path || !job->fp) { free(job->path); free(job->fp); free(job); close(job->listen_fd); return -2; }
+    memcpy(job->path, path, plen); job->path[plen] = 0; job->plen = plen;
+    memcpy(job->fp, want_fp, fplen); job->fp[fplen] = 0; job->fplen = fplen;
+    pthread_t th;
+    if (pthread_create(&th, NULL, bt_serve_thread, job) != 0) {
+        close(job->listen_fd); free(job->path); free(job->fp); free(job);
+        return -3;
+    }
+    pthread_detach(th);
+    return 0;
+}
+
+int bt_xfer_poll(char *out, size_t cap) {
+    if (cap == 0) return 0;
+    out[0] = 0;
+    const char *home = getenv("HOME"); if (!home) home = "/tmp";
+    char rpath[4096];
+    snprintf(rpath, sizeof(rpath), "%s/.cache/btether/xfer_result", home);
+    int fd = open(rpath, O_RDONLY);
+    if (fd < 0) return 0;
+    ssize_t n = read(fd, out, cap - 1);
+    close(fd);
+    unlink(rpath);
+    if (n <= 0) { out[0] = 0; return 0; }
+    out[n] = 0;
+    return (int)n;
 }
 
 long long bt_payload_fetch(const char *host, size_t hlen, int port, long long size,
@@ -1240,4 +1337,598 @@ int bt_mousepad(double dx, double dy, double x, double y, int has_xy,
         }
     }
     return 0;
+}
+
+
+/* =========================================================================
+ * Native lightweight menu-bar UI (lives in the Blood daemon process when
+ * launched from btether.app). The SwiftUI helper app is only launched on
+ * demand for the main window, so idle memory stays inside AppKit's floor.
+ * ========================================================================= */
+
+@interface BtMenuRow : NSButton
+@property (strong) NSColor *hoverColor;
+@end
+@implementation BtMenuRow
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    for (NSTrackingArea *ta in self.trackingAreas) [self removeTrackingArea:ta];
+    NSTrackingArea *area = [[NSTrackingArea alloc] initWithRect:self.bounds options:(NSTrackingMouseEnteredAndExited | NSTrackingActiveInKeyWindow | NSTrackingInVisibleRect) owner:self userInfo:nil];
+    [self addTrackingArea:area];
+}
+- (void)mouseEntered:(NSEvent *)event {
+    self.layer.backgroundColor = [NSColor.controlAccentColor colorWithAlphaComponent:0.18].CGColor;
+}
+- (void)mouseExited:(NSEvent *)event {
+    self.layer.backgroundColor = [NSColor.clearColor CGColor];
+}
+@end
+
+@interface BTUI : NSObject <UNUserNotificationCenterDelegate, NSPopoverDelegate>
+@property (nonatomic, strong) NSStatusItem *statusItem;
+@property (nonatomic, strong) NSPopover *popover;
+@property (nonatomic, strong) NSView *rootView;
+@property (nonatomic, strong) NSTextField *statusLabel;
+@property (nonatomic, strong) NSView *statusDot;
+@property (nonatomic, strong) NSTextField *deviceLabel;
+@property (nonatomic, strong) NSTextField *metaLabel;
+@property (nonatomic, strong) NSImageView *deviceIcon;
+@property (nonatomic, strong) NSView *deviceCard;
+@property (nonatomic, strong) NSView *callCard;
+@property (nonatomic, strong) NSTextField *callWhoLabel;
+@property (nonatomic, strong) NSView *mediaCard;
+@property (nonatomic, strong) NSImageView *artView;
+@property (nonatomic, strong) NSTextField *mediaTitle;
+@property (nonatomic, strong) NSTextField *mediaArtist;
+@property (nonatomic, strong) NSButton *playButton;
+@property (nonatomic, strong) NSButton *lockButton;
+@property (nonatomic, strong) NSView *lockColumn;
+@property (nonatomic, strong) NSStackView *rootStack;
+@property (nonatomic, assign) BOOL active;
+@property (nonatomic, assign) BOOL connected;
+@property (nonatomic, assign) BOOL playing;
+@property (nonatomic, assign) BOOL notificationsReady;
+@property (nonatomic, assign) BOOL authRequested;
+@property (nonatomic, strong) NSString *lastArtPath;
+@property (nonatomic, strong) NSString *lastSymbol;
+@property (nonatomic, strong) NSString *peerName;
+@property (nonatomic, strong) NSString *peerIP;
+@property (nonatomic, strong) NSString *batteryText;
+@property (nonatomic, strong) NSString *signalText;
+@property (nonatomic, strong) NSString *mediaTitleText;
+@property (nonatomic, strong) NSString *mediaArtistText;
+@property (nonatomic, strong) NSString *callWho;
+@property (nonatomic, assign) int callState;
+@property (nonatomic, assign) BOOL canLock;
+@end
+
+static BTUI *g_bt_ui = nil;
+
+static NSTextField *bt_label(NSString *text, CGFloat size, NSFontWeight weight, NSColor *color) {
+    NSTextField *l = [NSTextField labelWithString:text];
+    l.font = [NSFont systemFontOfSize:size weight:weight];
+    l.textColor = color;
+    l.lineBreakMode = NSLineBreakByTruncatingTail;
+    l.translatesAutoresizingMaskIntoConstraints = NO;
+    return l;
+}
+
+static NSButton *bt_icon_button(NSString *symbol, CGFloat size, NSColor *tint, id target, SEL action, NSString *tooltip) {
+    NSButton *b = [NSButton buttonWithImage:[NSImage imageWithSystemSymbolName:symbol accessibilityDescription:tooltip] target:target action:action];
+    b.bordered = NO;
+    b.imagePosition = NSImageOnly;
+    b.contentTintColor = tint;
+    b.toolTip = tooltip;
+    b.translatesAutoresizingMaskIntoConstraints = NO;
+    [b.widthAnchor constraintEqualToConstant:size].active = YES;
+    [b.heightAnchor constraintEqualToConstant:size].active = YES;
+    return b;
+}
+
+static NSView *bt_card(NSStackView *content, CGFloat radius) {
+    NSVisualEffectView *card = [[NSVisualEffectView alloc] initWithFrame:NSZeroRect];
+    card.material = NSVisualEffectMaterialPopover;
+    card.blendingMode = NSVisualEffectBlendingModeWithinWindow;
+    card.state = NSVisualEffectStateActive;
+    card.wantsLayer = YES;
+    card.layer.cornerRadius = radius;
+    card.layer.cornerCurve = kCACornerCurveContinuous;
+    card.layer.borderWidth = 0.7;
+    card.layer.borderColor = [NSColor.labelColor colorWithAlphaComponent:0.09].CGColor;
+    card.translatesAutoresizingMaskIntoConstraints = NO;
+    content.translatesAutoresizingMaskIntoConstraints = NO;
+    [card addSubview:content];
+    [NSLayoutConstraint activateConstraints:@[
+        [content.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:12],
+        [content.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-12],
+        [content.topAnchor constraintEqualToAnchor:card.topAnchor constant:11],
+        [content.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-11],
+    ]];
+    return card;
+}
+
+@implementation BTUI
+
++ (instancetype)shared {
+    if (!g_bt_ui) g_bt_ui = [[BTUI alloc] init];
+    return g_bt_ui;
+}
+
+- (void)sendCtl:(NSString *)cmd {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0) return;
+        int one = 1;
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+        struct timeval tv = { 5, 0 };
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        struct sockaddr_in a;
+        memset(&a, 0, sizeof(a));
+        a.sin_family = AF_INET;
+        a.sin_port = htons(17416);
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        if (connect(fd, (struct sockaddr *)&a, sizeof(a)) == 0) {
+            NSData *d = [[cmd stringByAppendingString:@"\n"] dataUsingEncoding:NSUTF8StringEncoding];
+            send(fd, d.bytes, d.length, 0);
+            char buf[4096];
+            while (read(fd, buf, sizeof(buf)) > 0) {}
+        }
+        close(fd);
+    });
+}
+
+- (void)openMainWindow:(id)sender {
+    NSString *helper = [[[NSBundle mainBundle] bundlePath] stringByAppendingPathComponent:@"Contents/Library/Helpers/BtetherWindow.app"];
+    NSURL *url = [NSURL fileURLWithPath:helper];
+    if ([[NSFileManager defaultManager] fileExistsAtPath:helper]) {
+        [[NSWorkspace sharedWorkspace] openApplicationAtURL:url configuration:[NSWorkspaceOpenConfiguration configuration] completionHandler:nil];
+    }
+}
+
+- (void)openSettingsWindow:(id)sender {
+    NSString *helper = [[[NSBundle mainBundle] bundlePath] stringByAppendingPathComponent:@"Contents/Library/Helpers/BtetherWindow.app"];
+    NSURL *url = [NSURL fileURLWithPath:helper];
+    if ([[NSFileManager defaultManager] fileExistsAtPath:helper]) {
+        NSWorkspaceOpenConfiguration *cfg = [NSWorkspaceOpenConfiguration configuration];
+        cfg.arguments = @[@"--section", @"settings"];
+        [[NSWorkspace sharedWorkspace] openApplicationAtURL:url configuration:cfg completionHandler:nil];
+    }
+}
+
+- (void)quitApp:(id)sender {
+    [self sendCtl:@"stop"];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        exit(0);
+    });
+}
+
+- (void)findPhone:(id)sender { [self sendCtl:@"ring"]; }
+- (void)sendClipboard:(id)sender {
+    NSPasteboard *pb = NSPasteboard.generalPasteboard;
+    NSString *s = [pb stringForType:NSPasteboardTypeString];
+    if (s.length == 0) return;
+    [pb clearContents];
+    [pb setString:s forType:NSPasteboardTypeString];
+}
+- (void)sendFiles:(id)sender {
+    NSOpenPanel *panel = [NSOpenPanel openPanel];
+    panel.canChooseFiles = YES;
+    panel.canChooseDirectories = NO;
+    panel.allowsMultipleSelection = YES;
+    panel.prompt = @"Send";
+    [NSApp activateIgnoringOtherApps:YES];
+    if ([panel runModal] == NSModalResponseOK) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            for (NSURL *u in panel.URLs) {
+                NSString *cmd = [@"sendfile\t" stringByAppendingString:u.path];
+                int fd = socket(AF_INET, SOCK_STREAM, 0);
+                if (fd < 0) continue;
+                struct timeval tv = { 70, 0 };
+                setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+                struct sockaddr_in a; memset(&a, 0, sizeof(a));
+                a.sin_family = AF_INET; a.sin_port = htons(17416); a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                if (connect(fd, (struct sockaddr *)&a, sizeof(a)) == 0) {
+                    NSData *d = [[cmd stringByAppendingString:@"\n"] dataUsingEncoding:NSUTF8StringEncoding];
+                    send(fd, d.bytes, d.length, 0);
+                    char buf[1024];
+                    while (read(fd, buf, sizeof(buf)) > 0) {}
+                }
+                close(fd);
+            }
+        });
+    }
+}
+- (void)muteRinger:(id)sender { [self sendCtl:@"mute"]; }
+- (void)lockPhone:(id)sender { [self sendCtl:@"lock"]; }
+- (void)mediaToggle:(id)sender { [self sendCtl:@"media\ttoggle"]; }
+- (void)mediaNext:(id)sender { [self sendCtl:@"media\tnext"]; }
+
+- (void)requestNotificationAuth {
+    if (self.authRequested) return;
+    if (NSBundle.mainBundle.bundleIdentifier == nil) return;
+    self.authRequested = YES;
+    UNUserNotificationCenter *c = [UNUserNotificationCenter currentNotificationCenter];
+    c.delegate = self;
+    [c requestAuthorizationWithOptions:(UNAuthorizationOptionAlert | UNAuthorizationOptionSound) completionHandler:^(BOOL granted, NSError *err) {
+        self.notificationsReady = YES;
+    }];
+}
+
+- (void)userNotificationCenter:(UNUserNotificationCenter *)center willPresentNotification:(UNNotification *)notification withCompletionHandler:(void (^)(UNNotificationPresentationOptions))completionHandler {
+    completionHandler(UNNotificationPresentationOptionBanner | UNNotificationPresentationOptionSound);
+}
+
+- (void)userNotificationCenter:(UNUserNotificationCenter *)center didReceiveNotificationResponse:(UNNotificationResponse *)response withCompletionHandler:(void (^)(void))completionHandler {
+    completionHandler();
+}
+
+- (void)showPopover:(id)sender {
+    if (self.popover.isShown) {
+        [self.popover performClose:nil];
+        return;
+    }
+    if (!self.rootView) [self buildUI];
+    if (!self.popover) {
+        self.popover = [[NSPopover alloc] init];
+        self.popover.behavior = NSPopoverBehaviorTransient;
+        self.popover.animates = YES;
+        NSViewController *vc = [[NSViewController alloc] init];
+        vc.view = self.rootView;
+        self.popover.contentViewController = vc;
+        self.popover.delegate = self;
+    }
+    [self updateUI];
+    [self layoutPopover];
+    [NSApp activateIgnoringOtherApps:YES];
+    [self.popover showRelativeToRect:self.statusItem.button.bounds ofView:self.statusItem.button preferredEdge:NSRectEdgeMaxY];
+}
+
+- (void)setupStatusItem {
+    [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+    [NSApp finishLaunching];
+    self.statusItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
+    NSImage *sym = [NSImage imageWithSystemSymbolName:@"antenna.radiowaves.left.and.right" accessibilityDescription:@"btether"];
+    sym.template = YES;
+    self.statusItem.button.image = sym;
+    self.statusItem.button.toolTip = @"btether";
+    self.statusItem.button.target = self;
+    self.statusItem.button.action = @selector(showPopover:);
+    self.active = YES;
+}
+
+- (void)buildUI {
+    self.rootView = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 344, 400)];
+    self.rootStack = [[NSStackView alloc] init];
+    self.rootStack.orientation = NSUserInterfaceLayoutOrientationVertical;
+    self.rootStack.alignment = NSLayoutAttributeLeading;
+    self.rootStack.spacing = 10;
+    self.rootStack.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.rootView addSubview:self.rootStack];
+    [NSLayoutConstraint activateConstraints:@[
+        [self.rootStack.leadingAnchor constraintEqualToAnchor:self.rootView.leadingAnchor constant:12],
+        [self.rootStack.trailingAnchor constraintEqualToAnchor:self.rootView.trailingAnchor constant:-12],
+        [self.rootStack.topAnchor constraintEqualToAnchor:self.rootView.topAnchor constant:12],
+        [self.rootStack.bottomAnchor constraintEqualToAnchor:self.rootView.bottomAnchor constant:-12],
+        [self.rootView.widthAnchor constraintEqualToConstant:344],
+    ]];
+
+    // Header
+    NSStackView *header = [NSStackView stackViewWithViews:@[]];
+    header.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    header.alignment = NSLayoutAttributeCenterY;
+    header.distribution = NSStackViewDistributionFill;
+    header.translatesAutoresizingMaskIntoConstraints = NO;
+    NSTextField *brand = bt_label(@"btether", 17, NSFontWeightBold, NSColor.labelColor);
+    self.statusDot = [[NSView alloc] init];
+    self.statusDot.wantsLayer = YES;
+    self.statusDot.layer.cornerRadius = 4;
+    self.statusDot.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.statusDot.widthAnchor constraintEqualToConstant:8].active = YES;
+    [self.statusDot.heightAnchor constraintEqualToConstant:8].active = YES;
+    self.statusLabel = bt_label(@"Not Connected", 12, NSFontWeightRegular, NSColor.secondaryLabelColor);
+    [header addArrangedSubview:brand];
+    [header addArrangedSubview:[NSView new]];
+    [header addArrangedSubview:self.statusDot];
+    [header addArrangedSubview:self.statusLabel];
+    [header setCustomSpacing:6 afterView:self.statusDot];
+    [self.rootStack addArrangedSubview:header];
+    [header.widthAnchor constraintEqualToAnchor:self.rootStack.widthAnchor].active = YES;
+
+    // Call card (only shown while ringing)
+    self.callWhoLabel = bt_label(@"", 12, NSFontWeightMedium, NSColor.labelColor);
+    NSButton *muteBtn = [NSButton buttonWithTitle:@"Mute Ringer" target:self action:@selector(muteRinger:)];
+    muteBtn.bezelStyle = NSBezelStyleRounded;
+    muteBtn.controlSize = NSControlSizeSmall;
+    NSStackView *callRow = [NSStackView stackViewWithViews:@[
+        bt_icon_button(@"phone.arrow.down.left.fill", 20, NSColor.systemOrangeColor, nil, NULL, @"Incoming call"),
+        self.callWhoLabel,
+        [NSView new],
+        muteBtn
+    ]];
+    callRow.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    callRow.alignment = NSLayoutAttributeCenterY;
+    callRow.spacing = 8;
+    self.callCard = bt_card(callRow, 14);
+    [self.rootStack addArrangedSubview:self.callCard];
+    [self.callCard.widthAnchor constraintEqualToAnchor:self.rootStack.widthAnchor].active = YES;
+    self.callCard.hidden = YES;
+
+    // Device card
+    self.deviceIcon = [[NSImageView alloc] init];
+    self.deviceIcon.image = [NSImage imageWithSystemSymbolName:@"iphone.gen3" accessibilityDescription:@"Phone"];
+    self.deviceIcon.contentTintColor = NSColor.controlAccentColor;
+    self.deviceIcon.symbolConfiguration = [NSImageSymbolConfiguration configurationWithPointSize:25 weight:NSFontWeightLight];
+    self.deviceIcon.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.deviceIcon.widthAnchor constraintEqualToConstant:30].active = YES;
+    [self.deviceIcon.heightAnchor constraintEqualToConstant:38].active = YES;
+    self.deviceLabel = bt_label(@"Phone", 14, NSFontWeightSemibold, NSColor.labelColor);
+    self.metaLabel = bt_label(@"Waiting for phone…", 11, NSFontWeightRegular, NSColor.secondaryLabelColor);
+    NSStackView *devText = [NSStackView stackViewWithViews:@[self.deviceLabel, self.metaLabel]];
+    devText.orientation = NSUserInterfaceLayoutOrientationVertical;
+    devText.alignment = NSLayoutAttributeLeading;
+    devText.spacing = 2;
+    NSStackView *devTop = [NSStackView stackViewWithViews:@[self.deviceIcon, devText, [NSView new]]];
+    devTop.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    devTop.alignment = NSLayoutAttributeCenterY;
+    devTop.spacing = 10;
+    [self.deviceIcon.widthAnchor constraintEqualToConstant:30].active = YES;
+
+    NSStackView *actions = [NSStackView stackViewWithViews:@[]];
+    actions.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    actions.distribution = NSStackViewDistributionFillEqually;
+    actions.spacing = 4;
+    NSButton *find = bt_icon_button(@"speaker.wave.3.fill", 34, NSColor.controlAccentColor, self, @selector(findPhone:), @"Find Phone");
+    NSButton *clip = bt_icon_button(@"doc.on.clipboard", 34, NSColor.controlAccentColor, self, @selector(sendClipboard:), @"Send Clipboard");
+    NSButton *send = bt_icon_button(@"arrow.up.doc", 34, NSColor.controlAccentColor, self, @selector(sendFiles:), @"Send Files");
+    self.lockButton = bt_icon_button(@"lock.fill", 34, NSColor.controlAccentColor, self, @selector(lockPhone:), @"Lock Phone");
+    for (NSButton *b in @[find, clip, send, self.lockButton]) {
+        b.wantsLayer = YES;
+        b.layer.cornerRadius = 17;
+        b.layer.backgroundColor = [NSColor.controlAccentColor colorWithAlphaComponent:0.13].CGColor;
+        [actions addArrangedSubview:b];
+    }
+    NSStackView *deviceContent = [NSStackView stackViewWithViews:@[devTop, actions]];
+    deviceContent.orientation = NSUserInterfaceLayoutOrientationVertical;
+    deviceContent.spacing = 10;
+    self.deviceCard = bt_card(deviceContent, 16);
+    [self.rootStack addArrangedSubview:self.deviceCard];
+    [self.deviceCard.widthAnchor constraintEqualToAnchor:self.rootStack.widthAnchor].active = YES;
+    [devTop.widthAnchor constraintEqualToAnchor:deviceContent.widthAnchor].active = YES;
+    [actions.widthAnchor constraintEqualToAnchor:deviceContent.widthAnchor].active = YES;
+
+    // Now Playing card
+    self.artView = [[NSImageView alloc] init];
+    self.artView.imageScaling = NSImageScaleAxesIndependently;
+    self.artView.wantsLayer = YES;
+    self.artView.layer.cornerRadius = 7;
+    self.artView.layer.masksToBounds = YES;
+    self.artView.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.artView.widthAnchor constraintEqualToConstant:40].active = YES;
+    [self.artView.heightAnchor constraintEqualToConstant:40].active = YES;
+    self.mediaTitle = bt_label(@"", 13, NSFontWeightMedium, NSColor.labelColor);
+    self.mediaArtist = bt_label(@"", 11, NSFontWeightRegular, NSColor.secondaryLabelColor);
+    NSStackView *mediaText = [NSStackView stackViewWithViews:@[self.mediaTitle, self.mediaArtist]];
+    mediaText.orientation = NSUserInterfaceLayoutOrientationVertical;
+    mediaText.alignment = NSLayoutAttributeLeading;
+    mediaText.spacing = 1;
+    self.playButton = bt_icon_button(@"play.fill", 28, NSColor.whiteColor, self, @selector(mediaToggle:), @"Play/Pause");
+    self.playButton.wantsLayer = YES;
+    self.playButton.layer.cornerRadius = 14;
+    self.playButton.layer.backgroundColor = NSColor.controlAccentColor.CGColor;
+    NSButton *nextBtn = bt_icon_button(@"forward.fill", 24, NSColor.labelColor, self, @selector(mediaNext:), @"Next");
+    NSStackView *mediaRow = [NSStackView stackViewWithViews:@[self.artView, mediaText, [NSView new], self.playButton, nextBtn]];
+    mediaRow.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    mediaRow.alignment = NSLayoutAttributeCenterY;
+    mediaRow.spacing = 8;
+    self.mediaCard = bt_card(mediaRow, 14);
+    [self.rootStack addArrangedSubview:self.mediaCard];
+    [self.mediaCard.widthAnchor constraintEqualToAnchor:self.rootStack.widthAnchor].active = YES;
+    self.mediaCard.hidden = YES;
+
+    // Menu rows
+    NSStackView *rows = [[NSStackView alloc] init];
+    rows.orientation = NSUserInterfaceLayoutOrientationVertical;
+    rows.alignment = NSLayoutAttributeLeading;
+    rows.spacing = 1;
+    rows.translatesAutoresizingMaskIntoConstraints = NO;
+    NSArray *rowDefs = @[
+        @[@"macwindow", @"Open btether", NSStringFromSelector(@selector(openMainWindow:))],
+        @[@"gearshape", @"Open Settings / Window", NSStringFromSelector(@selector(openSettingsWindow:))],
+        @[@"power", @"Quit btether", NSStringFromSelector(@selector(quitApp:))]
+    ];
+    for (NSArray *def in rowDefs) {
+        BtMenuRow *row = [BtMenuRow buttonWithTitle:def[1] target:self action:NSSelectorFromString(def[2])];
+        row.bordered = NO;
+        row.alignment = NSLayoutAttributeLeft;
+        row.image = [NSImage imageWithSystemSymbolName:def[0] accessibilityDescription:def[1]];
+        row.imagePosition = NSImageLeading;
+        row.contentTintColor = NSColor.labelColor;
+        row.font = [NSFont systemFontOfSize:13 weight:NSFontWeightRegular];
+        row.wantsLayer = YES;
+        row.layer.cornerRadius = 7;
+        row.translatesAutoresizingMaskIntoConstraints = NO;
+        [row.heightAnchor constraintEqualToConstant:28].active = YES;
+        [rows addArrangedSubview:row];
+        [row.widthAnchor constraintEqualToAnchor:rows.widthAnchor].active = YES;
+    }
+    [self.rootStack addArrangedSubview:rows];
+    [rows.widthAnchor constraintEqualToAnchor:self.rootStack.widthAnchor].active = YES;
+    [self updateUI];
+}
+
+- (void)popoverDidClose:(NSNotification *)notification {
+    [self releasePopoverUI];
+}
+
+- (void)releasePopoverUI {
+    self.popover = nil;
+    self.rootView = nil;
+    self.rootStack = nil;
+    self.statusLabel = nil;
+    self.statusDot = nil;
+    self.deviceLabel = nil;
+    self.metaLabel = nil;
+    self.deviceIcon = nil;
+    self.deviceCard = nil;
+    self.callCard = nil;
+    self.callWhoLabel = nil;
+    self.mediaCard = nil;
+    self.artView = nil;
+    self.mediaTitle = nil;
+    self.mediaArtist = nil;
+    self.playButton = nil;
+    self.lockButton = nil;
+}
+
+- (void)layoutPopover {
+    if (!self.rootView) return;
+    [self.rootView layoutSubtreeIfNeeded];
+    NSSize fitting = [self.rootView fittingSize];
+    NSSize sz = NSMakeSize(344, MAX(140, fitting.height));
+    self.rootView.frame = NSMakeRect(0, 0, sz.width, sz.height);
+    if (self.popover) self.popover.contentSize = sz;
+}
+
+- (void)updateUI {
+    if (!self.active) return;
+    NSString *sym0 = self.connected ? @"antenna.radiowaves.left.and.right" : @"iphone.slash";
+    if (![self.lastSymbol isEqualToString:sym0]) {
+        self.lastSymbol = sym0;
+        NSImage *bar0 = [NSImage imageWithSystemSymbolName:sym0 accessibilityDescription:@"btether"];
+        bar0.template = YES;
+        self.statusItem.button.image = bar0;
+    }
+    if (!self.rootView) return;
+    self.statusLabel.stringValue = self.connected ? @"Connected" : @"Not Connected";
+    self.statusDot.layer.backgroundColor = (self.connected ? NSColor.systemGreenColor : NSColor.secondaryLabelColor).CGColor;
+    self.deviceLabel.stringValue = self.connected ? (self.peerName.length ? self.peerName : @"Phone") : @"Not Connected";
+    if (self.connected) {
+        NSMutableArray *bits = [NSMutableArray array];
+        if (self.batteryText.length) [bits addObject:self.batteryText];
+        if (self.signalText.length) [bits addObject:self.signalText];
+        self.metaLabel.stringValue = bits.count ? [bits componentsJoinedByString:@"  ·  "] : self.peerIP;
+        self.deviceIcon.image = [NSImage imageWithSystemSymbolName:@"iphone.gen3" accessibilityDescription:@"Phone"];
+    } else {
+        self.metaLabel.stringValue = @"Waiting for your phone on Wi-Fi…";
+        self.deviceIcon.image = [NSImage imageWithSystemSymbolName:@"iphone.slash" accessibilityDescription:@"Phone offline"];
+    }
+    self.lockButton.hidden = !(self.connected && self.canLock);
+    self.callCard.hidden = !(self.connected && self.callState == 1);
+    if (self.callState == 1) {
+        self.callWhoLabel.stringValue = self.callWho.length ? [NSString stringWithFormat:@"Incoming call — %@", self.callWho] : @"Incoming call";
+    }
+    BOOL hasMedia = self.connected && self.mediaTitleText.length > 0;
+    self.mediaCard.hidden = !hasMedia;
+    if (hasMedia) {
+        self.mediaTitle.stringValue = self.mediaTitleText;
+        self.mediaArtist.stringValue = self.mediaArtistText.length ? self.mediaArtistText : @"Playing";
+        self.playButton.image = [NSImage imageWithSystemSymbolName:(self.playing ? @"pause.fill" : @"play.fill") accessibilityDescription:@"Play/Pause"];
+        if (self.lastArtPath.length && [[NSFileManager defaultManager] fileExistsAtPath:self.lastArtPath]) {
+            NSImage *art = [[NSImage alloc] initWithContentsOfFile:self.lastArtPath];
+            if (art) self.artView.image = art;
+            else self.artView.image = [NSImage imageWithSystemSymbolName:@"music.note" accessibilityDescription:@"Music"];
+        } else {
+            self.artView.image = [NSImage imageWithSystemSymbolName:@"music.note" accessibilityDescription:@"Music"];
+        }
+    }
+    if (self.popover && self.popover.isShown) [self layoutPopover];
+}
+
+- (void)processAlerts {
+    NSString *path = [NSHomeDirectory() stringByAppendingPathComponent:@".cache/btether/alerts.tsv"];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSDictionary *attrs = [fm attributesOfItemAtPath:path error:nil];
+    if (!attrs || [attrs[NSFileSize] unsignedLongLongValue] == 0) return;
+    if (NSBundle.mainBundle.bundleIdentifier == nil) return;
+    if (!self.notificationsReady) { [self requestNotificationAuth]; return; }
+    NSString *raw = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
+    if (!raw.length) return;
+    [@"" writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    UNUserNotificationCenter *center = [UNUserNotificationCenter currentNotificationCenter];
+    for (NSString *line in [raw componentsSeparatedByString:@"\n"]) {
+        if (!line.length) continue;
+        NSArray<NSString *> *parts = [line componentsSeparatedByString:@"\t"];
+        if (parts.count < 2) continue;
+        NSString *ident = parts[0];
+        NSString *title = parts[1];
+        NSString *body = parts.count > 2 ? [[parts subarrayWithRange:NSMakeRange(2, parts.count - 2)] componentsJoinedByString:@"\t"] : @"";
+        if (!title.length) title = @"btether";
+        UNMutableNotificationContent *content = [[UNMutableNotificationContent alloc] init];
+        content.title = title;
+        content.body = body ?: @"";
+        content.sound = [UNNotificationSound defaultSound];
+        UNTimeIntervalNotificationTrigger *trig = [UNTimeIntervalNotificationTrigger triggerWithTimeInterval:0.1 repeats:NO];
+        UNNotificationRequest *req = [UNNotificationRequest requestWithIdentifier:[NSString stringWithFormat:@"bt-%@-%f", ident, [NSDate.date timeIntervalSince1970]] content:content trigger:trig];
+        [center addNotificationRequest:req withCompletionHandler:nil];
+    }
+}
+
+- (void)pump {
+    if (!self.active) return;
+    int n = 0;
+    while (n < 40) {
+        NSEvent *e = [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:[NSDate distantPast] inMode:NSDefaultRunLoopMode dequeue:YES];
+        if (!e) break;
+        [NSApp sendEvent:e];
+        n++;
+    }
+    [NSApp updateWindows];
+    if (self.rootView && self.popover && !self.popover.isShown) {
+        [self releasePopoverUI];
+        [NSApp updateWindows];
+    }
+    static CFAbsoluteTime lastAlertCheck = 0;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (now - lastAlertCheck > 0.35) {
+        lastAlertCheck = now;
+        [self processAlerts];
+    }
+}
+@end
+
+int bt_ui_init(const char *name, size_t nlen) {
+    if (!NSBundle.mainBundle.bundleIdentifier) return 0;
+    @autoreleasepool {
+        if (freopen("/tmp/btether.log", "a", stdout)) { dup2(STDOUT_FILENO, STDERR_FILENO); setvbuf(stdout, NULL, _IOLBF, 0); }
+        [NSApp sharedApplication];
+        BTUI *ui = [BTUI shared];
+        [ui setupStatusItem];
+        return 1;
+    }
+}
+
+int bt_ui_update(int connected, const char *peer, size_t peer_len, const char *ip, size_t ip_len,
+                 const char *battery, size_t bat_len, int charging,
+                 const char *signal, size_t sig_len,
+                 const char *title, size_t tlen, const char *artist, size_t alen, int playing,
+                 const char *art, size_t art_len,
+                 const char *callwho, size_t cwlen, int callstate, int canlock) {
+    if (!g_bt_ui || !g_bt_ui.active) return 0;
+    @autoreleasepool {
+        BTUI *ui = g_bt_ui;
+        ui.connected = connected != 0;
+        ui.peerName = peer && peer_len ? [[NSString alloc] initWithBytes:peer length:peer_len encoding:NSUTF8StringEncoding] : @"";
+        ui.peerIP = ip && ip_len ? [[NSString alloc] initWithBytes:ip length:ip_len encoding:NSUTF8StringEncoding] : @"";
+        NSString *b = battery && bat_len ? [[NSString alloc] initWithBytes:battery length:bat_len encoding:NSUTF8StringEncoding] : @"";
+        ui.batteryText = b.length ? [NSString stringWithFormat:@"%@%@", b, charging ? @" ⚡" : @""] : @"";
+        ui.signalText = signal && sig_len ? [[NSString alloc] initWithBytes:signal length:sig_len encoding:NSUTF8StringEncoding] : @"";
+        ui.mediaTitleText = title && tlen ? [[NSString alloc] initWithBytes:title length:tlen encoding:NSUTF8StringEncoding] : @"";
+        ui.mediaArtistText = artist && alen ? [[NSString alloc] initWithBytes:artist length:alen encoding:NSUTF8StringEncoding] : @"";
+        ui.playing = playing != 0;
+        NSString *artPath = art && art_len ? [[NSString alloc] initWithBytes:art length:art_len encoding:NSUTF8StringEncoding] : @"";
+        if (![ui.lastArtPath isEqualToString:artPath]) ui.lastArtPath = artPath;
+        ui.callWho = callwho && cwlen ? [[NSString alloc] initWithBytes:callwho length:cwlen encoding:NSUTF8StringEncoding] : @"";
+        ui.callState = callstate;
+        ui.canLock = canlock != 0;
+        [ui updateUI];
+        return 1;
+    }
+}
+
+int bt_ui_pump(void) {
+    if (!g_bt_ui || !g_bt_ui.active) return 0;
+    @autoreleasepool {
+        [g_bt_ui pump];
+    }
+    return 1;
 }

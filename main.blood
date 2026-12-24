@@ -30,6 +30,8 @@ extern service Kdc {
     fn file_size(path: [u8]) -> i64 = "bt_file_size"
     fn payload_listen() -> i32 = "bt_payload_listen"
     fn payload_serve(path: [u8], want_fp: [u8]) -> i64 = "bt_payload_serve"
+    fn payload_serve_async(path: [u8], want_fp: [u8]) -> i32 = "bt_payload_serve_async"
+    fn xfer_poll(mut out: [u8]) -> i32 = "bt_xfer_poll"
     fn payload_fetch(host: [u8], port: i32, size: i64, dest: [u8], want_fp: [u8]) -> i64 = "bt_payload_fetch"
     fn append_file(path: [u8], data: [u8]) -> i32 = "bt_append_file"
     fn write_file(path: [u8], data: [u8]) -> i32 = "bt_write_file"
@@ -44,6 +46,9 @@ extern service Kdc {
     fn ax_trusted() -> i32 = "bt_ax_trusted"
     fn ax_prompt() = "bt_ax_prompt"
     fn mousepad(dx: f64, dy: f64, x: f64, y: f64, has_xy: i32, single: i32, dbl: i32, middle: i32, right: i32, hold: i32, release: i32, scroll: i32, ctrl: i32, alt: i32, shift: i32, superk: i32, key: [u8], special: i32) -> i32 = "bt_mousepad"
+    fn ui_init(name: [u8]) -> i32 = "bt_ui_init"
+    fn ui_update(connected: i32, peer: [u8], ip: [u8], battery: [u8], charging: i32, signal: [u8], title: [u8], artist: [u8], playing: i32, art: [u8], callwho: [u8], callstate: i32, canlock: i32) -> i32 = "bt_ui_update"
+    fn ui_pump() -> i32 = "bt_ui_pump"
 }
 
 priv const IDENTITY_EXTRA: str = "\"incomingCapabilities\":[\"kdeconnect.ping\",\"kdeconnect.clipboard\",\"kdeconnect.clipboard.connect\",\"kdeconnect.notification\",\"kdeconnect.notification.request\",\"kdeconnect.notification.reply\",\"kdeconnect.battery\",\"kdeconnect.connectivity_report\",\"kdeconnect.telephony\",\"kdeconnect.share.request\",\"kdeconnect.share.request.update\",\"kdeconnect.findmyphone.request\",\"kdeconnect.sms.messages\",\"kdeconnect.sms.attachment_file\",\"kdeconnect.mpris\",\"kdeconnect.contacts.response_uids_timestamps\",\"kdeconnect.contacts.response_vcards\",\"kdeconnect.sftp\",\"kdeconnect.runcommand\",\"kdeconnect.runcommand.request\",\"kdeconnect.lock\",\"kdeconnect.systemvolume\",\"kdeconnect.systemvolume.request\",\"kdeconnect.mousepad.request\",\"kdeconnect.mousepad.keyboardstate\",\"kdeconnect.mousepad.echo\",\"kdeconnect.presenter\",\"kdeconnect.mpris.request\"],\"outgoingCapabilities\":[\"kdeconnect.lock\",\"kdeconnect.ping\",\"kdeconnect.clipboard\",\"kdeconnect.clipboard.connect\",\"kdeconnect.notification\",\"kdeconnect.notification.request\",\"kdeconnect.notification.reply\",\"kdeconnect.battery\",\"kdeconnect.share.request\",\"kdeconnect.findmyphone.request\",\"kdeconnect.mpris.request\",\"kdeconnect.mpris\",\"kdeconnect.systemvolume.request\",\"kdeconnect.systemvolume\",\"kdeconnect.sms.request\",\"kdeconnect.sms.request_conversations\",\"kdeconnect.sms.request_conversation\",\"kdeconnect.sms.request_attachment\",\"kdeconnect.contacts.request_all_uids_timestamps\",\"kdeconnect.contacts.request_vcards_by_uid\",\"kdeconnect.telephony.request_mute\",\"kdeconnect.sftp.request\",\"kdeconnect.runcommand\",\"kdeconnect.runcommand.output\",\"kdeconnect.lock.request\",\"kdeconnect.mousepad.keyboardstate\",\"kdeconnect.mousepad.echo\"]"
@@ -375,7 +380,7 @@ priv fn clear_presence_state(home: str) needs { btether.Kdc, std.sys.Fs } {
         if t >= l.len { continue }
         let k: str = l[0..t]
         let is_media: bool = k.starts_with("media")
-        let is_presence: bool = k == "battery" || k == "signal" || k == "locked" || k == "call" || k == "phone_sinks" || k == "peer_incoming_caps" || k == "peer_outgoing_caps"
+        let is_presence: bool = k == "battery" || k == "signal" || k == "locked" || k == "call" || k == "call_who" || k == "phone_sinks" || k == "peer_incoming_caps" || k == "peer_outgoing_caps"
         if is_media || is_presence { continue }
         out = "$out$l\n"
     }
@@ -1162,19 +1167,23 @@ priv fn handle_packet(v: std.json.Value, device_name: str, peer_id: str, peer_ip
             if cancel {
                 log_line("telephony event: $ev cancelled")
                 state_set(home, "call", "")
+                state_set(home, "call_who", "")
             } else if ev == "ringing" {
                 log_line("telephony event: ringing")
                 state_set(home, "call", "ringing")
+                state_set(home, "call_who", tsv_clean(who))
                 let sub: str = if !cname.is_empty() && !num.is_empty() { "$num — Incoming call" } else { "Incoming call" }
                 ui_alert(home, who, sub)
             } else if ev == "missedCall" {
                 log_line("telephony event: missedCall")
-                state_set(home, "call", "missed")
+                state_set(home, "call", "")
+                state_set(home, "call_who", "")
                 let sub: str = if !cname.is_empty() && !num.is_empty() { "$num — Missed call" } else { "Missed call" }
                 ui_alert(home, who, sub)
             } else if ev == "talking" {
                 log_line("telephony event: talking")
                 state_set(home, "call", "talking")
+                state_set(home, "call_who", tsv_clean(who))
                 ui_alert(home, who, "Call in progress")
             } else if ev == "sms" {
                 log_line("telephony event: sms")
@@ -1434,6 +1443,7 @@ priv fn run_daemon(peer_id_cfg: str, peer_fp_cfg: str, peer_ip_cfg: str, device_
     let peer_fp: str = peer_fp_cfg.clone()
     let peer_ip: str = peer_ip_cfg.clone()
 
+    let ui_on: bool = Kdc.ui_init(device_name) == 1i32
     let cache_dir: str = "$home/.cache/btether"
     let _ = try { std.sys.Fs.make_dir_all(cache_dir)?; true } catch { std.sys.IoError { .. } => false }
     let att_dir: str = "$cache_dir/attachments"
@@ -1461,7 +1471,7 @@ priv fn run_daemon(peer_id_cfg: str, peer_fp_cfg: str, peer_ip_cfg: str, device_
     let running: bool = true
 
     while running {
-        let bits: i32 = Kdc.poll(listener_fd, udp_fd, ctl_fd, 500)
+        let bits: i32 = Kdc.poll(listener_fd, udp_fd, ctl_fd, if ui_on { 150i32 } else { 500i32 })
         let now: u64 = std.sys.Clock.now() / 1_000_000u64
 
         // Broadcast discovery only while disconnected; announcing while connected
@@ -1607,15 +1617,13 @@ priv fn run_daemon(peer_id_cfg: str, peer_fp_cfg: str, peer_ip_cfg: str, device_
                                 let ts: i64 = (std.sys.Clock.now() / 1_000_000u64).to_i64()
                                 let _ = Kdc.conn_send(active, mk_share_file_packet(fname, sz, port, ts))
                                 log_line("offering '$fname' ($sz bytes) on payload port $port")
-                                let sent: i64 = Kdc.payload_serve(arg, peer_fp)
-                                if sent == sz {
-                                    log_line("file sent: $fname ($sent bytes)")
-                                    add_transfer(home, "outgoing", fname, std.text.show(sent), "sent")
-                                    "sent $sent bytes\n"
+                                let arc: i32 = Kdc.payload_serve_async(arg, peer_fp)
+                                if arc == 0i32 {
+                                    "sending $fname ($sz bytes)\n"
                                 } else {
-                                    log_line("file send failed (rc=$sent expected=$sz)")
+                                    log_line("file send could not start (rc=$arc)")
                                     add_transfer(home, "outgoing", fname, std.text.show(sz), "failed")
-                                    "send failed (rc=$sent)\n"
+                                    "send failed to start\n"
                                 }
                             }
                         }
@@ -1849,6 +1857,47 @@ priv fn run_daemon(peer_id_cfg: str, peer_fp_cfg: str, peer_ip_cfg: str, device_
                 }
                 let _ = Kdc.ctl_reply(cfd, resp)
             }
+        }
+
+        // Completed asynchronous outgoing file payloads.
+        let xbuf: [u8; 512] = [0u8; 512]
+        let xn: i32 = Kdc.xfer_poll(mut xbuf)
+        if xn > 0i32 {
+            let xline: str = std.text.from_utf8_lossy(xbuf[0..xn.to_u64()]).trim().clone()
+            let xf: Vec<str> = xline.split("\t")
+            if xf.len() >= 3u64 {
+                let xstatus: str = xf.get(0) ?? ""
+                let xsize: str = xf.get(1) ?? "0"
+                let xname: str = xf.get(2) ?? "file"
+                if xstatus == "sent" {
+                    log_line("file sent: $xname ($xsize bytes)")
+                    add_transfer(home, "outgoing", xname, xsize, "sent")
+                } else {
+                    log_line("file send failed: $xname (rc=$xsize)")
+                    add_transfer(home, "outgoing", xname, "0", "failed")
+                }
+            }
+        }
+
+        // Native menu-bar UI (inside this process when running as btether.app).
+        if ui_on {
+            let u_peer: str = state_get(home, "peer_name")
+            let u_bat: str = state_get(home, "battery")
+            let charging_i: i32 = if u_bat.contains("charging=true") { 1i32 } else { 0i32 }
+            let bat_short: str = if u_bat.is_empty() { "" } else { u_bat[0..(try { u_bat.find(" ")? } catch { NotFound { .. } => u_bat.len })] }
+            let u_sig: str = state_get(home, "signal")
+            let sig_short: str = if u_sig.is_empty() { "" } else { u_sig[0..(try { u_sig.find(" ")? } catch { NotFound { .. } => u_sig.len })] }
+            let u_title: str = state_get(home, "media_title")
+            let u_artist: str = state_get(home, "media_artist")
+            let u_playing_i: i32 = if state_get(home, "media_playing") == "true" { 1i32 } else { 0i32 }
+            let u_art: str = state_get(home, "media_art")
+            let u_call: str = state_get(home, "call")
+            let u_callwho: str = state_get(home, "call_who")
+            let call_n: i32 = if u_call == "ringing" { 1i32 } else if u_call == "talking" { 2i32 } else { 0i32 }
+            let caps_now: str = state_get(home, "peer_incoming_caps")
+            let can_lock_i: i32 = if csv_has(caps_now, "kdeconnect.lock.request") { 1i32 } else { 0i32 }
+            let _ = Kdc.ui_update(if active >= 0i32 { 1i32 } else { 0i32 }, u_peer, peer_ip, bat_short, charging_i, sig_short, u_title, u_artist, u_playing_i, u_art, u_callwho, call_n, can_lock_i)
+            let _ = Kdc.ui_pump()
         }
 
         // Drain the active encrypted connection.

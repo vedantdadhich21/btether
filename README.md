@@ -6,14 +6,14 @@
 
 | | Tether (SwiftUI) | btether |
 |---|---:|---:|
-| Physical footprint | 23 MB background published; 50–80 MB window open | **menu-bar idle: ~22 MB app + ~7.5 MB daemon; window open: ~52 MB app + ~7.5 MB daemon** (`footprint`) |
+| Physical footprint | 23 MB background published; 50–80 MB window open | **single idle process ~15 MB** (Blood daemon + native AppKit menu bar); full SwiftUI window helper ~48 MB only while opened (`footprint`) |
 | Binary | ~2.3 MB | ~0.6 MB daemon + ~2.5 MB UI |
 
 ## App UI
 
-The flat `NSMenu` was replaced with a native SwiftUI app with a proper branded app icon (`app/AppIcon.icns`):
+The app has a proper branded icon (`app/AppIcon.icns`) and a lightweight single-process design:
 
-- **Launch is menu-bar-only**: accessory activation policy, no window, no Dock icon, and only status/state/alerts are polled (~22 MB footprint instead of ~48 MB). Open the main window from the popover; closing it releases the window, switches back to accessory and clears heavy caches; the app keeps running in the menu bar.
+- **One idle process**: Blood daemon + native AppKit status item/popover in `btether.app/Contents/MacOS/btether` (~15 MB footprint, one Activity Monitor row; no Dock icon, no window). The popover content is built lazily on first click and released on close. The SwiftUI main window lives in an on-demand helper bundle (`BtetherWindow.app`) launched only when you choose Open btether / Open Settings; closing that window quits only the helper, never the daemon/menu bar. Earlier SwiftUI menu-bar idle was ~48 MB + ~7.6 MB daemon.
 - **Menu-bar popover** (window-style): header + connection status, glass device card with Find / Clipboard / Send Files (and Lock only when the peer supports it) circle actions, compact Now Playing card with album art and Play/Pause + Next, menu rows for Open btether / Settings / Quit. Drop files anywhere on it to send.
 - **Main window** with sidebar (device card, Overview / Messages / Notifications / Files / Commands / Settings, badge counts, battery/signal/connection footer) and detail panes:
   - **Overview**: device hero with battery gauge and status pills, Now Playing card with album art, title/artist/album, Previous / Play-Pause / Next, progress, 15 s seek controls, volume slider, battery/cellular/connection stat cards, six quick actions, notifications and recent-file previews.
@@ -37,7 +37,12 @@ Built with `swiftc` (`app/ui/*.swift`) into `btether.app`; no Electron/Qt/WebVie
 ### Clipboard
 - Automatic **Mac → phone** clipboard sync, echo-suppressed; phone clearing clipboard clears the Mac clipboard.
 - Plain `kdeconnect.clipboard` and timestamped `kdeconnect.clipboard.connect` handled separately: connect packets with timestamp ≤ 0 or older than our last local change are ignored so stale phone caches don't overwrite a newer Mac clipboard. Echo regression fixed (current pasteboard compared, not stale last-sent string).
-- **Android 10+ restriction (not a btether/Tether bug):** Android blocks background apps from reading the clipboard, so automatic **phone → Mac** copying is not possible in stock KDE Connect Android. Copy on the phone and tap **Send Clipboard** in KDE Connect's persistent notification (or Android 14+ Quick Settings tile); the Mac receives it immediately. True auto-sync requires KDE Connect's documented `adb shell pm grant org.kde.kdeconnect_tp android.permission.READ_LOGS` + overlay workaround on the phone. This is stated in Settings → Phone Notes.
+- **Android 10+ restriction (not a btether/Tether bug):** Android blocks background apps from reading the clipboard, so automatic **phone → Mac** copying is not possible in stock KDE Connect Android. Copy on the phone and tap **Send Clipboard** in KDE Connect's persistent notification (or Android 14+ Quick Settings tile); the Mac receives it immediately.
+- **True automatic phone → Mac sync:** use the one-time KDE Connect READ_LOGS + overlay workaround. `scripts/enable-android-clipboard-sync.sh` or the **Run ADB Auto-Sync Setup** button in Settings → Phone Notes runs:
+  `adb -d shell pm grant org.kde.kdeconnect_tp android.permission.READ_LOGS`,
+  `adb -d shell appops set org.kde.kdeconnect_tp SYSTEM_ALERT_WINDOW allow`,
+  `adb -d shell am force-stop org.kde.kdeconnect_tp`.
+  Requires USB debugging / wireless adb authorized once; afterwards Android KDE Connect reads copied text automatically and syncs it to the Mac.
 - Mac→phone action from UI bumps the pasteboard so the daemon auto-sync bridge sends the full text without control-buffer truncation.
 
 ### Notifications
@@ -52,8 +57,9 @@ Built with `swiftc` (`app/ui/*.swift`) into `btether.app`; no Electron/Qt/WebVie
 - **Live verified**: 597 conversations / 610 messages, contact lookup ("Papa"), thread history bubbles, message loading.
 - **Live verified**: 700 contacts synced via UID/timestamp diff → vCard fetch.
 
-### Calls, status, lock
-- Battery (numeric), connectivity (network type + strongest signal), lock state, mute ringer, telephony notifications (with cancel handling).
+### Calls, status, lock, mute
+- Battery (numeric), connectivity (network type + strongest signal), lock state, telephony notifications (with cancel handling).
+- **Mute Ringer** is shown only while `callState == ringing` (incoming call card in the menu-bar popover and Overview/helper window), matching Android KDE Connect's telephony plugin: it unmutes on ringing and mute only takes effect while the call is actively ringing. Clicking mute outside a call previously did nothing by protocol design, so it is no longer offered then.
 - **Lock Phone:** KDE Connect for Android has no lock plugin (no `kdeconnect.lock.request` capability, no device-admin receiver). btether parses the phone's advertised capabilities, refuses to send a useless request, hides the Lock action when unsupported, and explains it in Settings → Phone Notes. The packet format matches Tether for desktop peers that do support lock.
 - Ring Phone (`kdeconnect.findmyphone.request`) live verified; ring Mac plays a system sound.
 
@@ -66,7 +72,7 @@ Built with `swiftc` (`app/ui/*.swift`) into `btether.app`; no Electron/Qt/WebVie
 - Phone volume sinks parsed/cached (phone sink control UI not yet added).
 
 ### Files and sharing
-- Outgoing file share (`sendfile` / UI Choose Files / drag-drop): payload TLS server on 1739–1764, pinned client cert, serves exactly the advertised size, filename sanitized, temp + atomic rename for received files, verified byte-for-byte.
+- Outgoing file share (`sendfile` / UI Choose Files / drag-drop): payload TLS server on 1739–1764, pinned client cert, serves exactly the advertised size, filename sanitized, temp + atomic rename for received files, verified byte-for-byte. Transfers run in a detached thread with a 1 MB socket buffer and single TLS flush; the control call returns immediately ("sending …"), leaving the daemon/UI responsive, and completion is logged to transfers.tsv. Measured live: 2 MB in ~1.2 s; a control reply in 0.01 s.
 - Incoming files: pinned TLS fetch to a temp file then atomic rename, saved to `~/Downloads`; **live verified** a 154,457-byte PDF received from the real phone, plus mock byte-for-byte; path traversal sanitized.
 - SMS attachment payloads handled and recorded.
 - Shared text/URL notifications (URL not auto-opened yet).
@@ -94,7 +100,7 @@ sh scripts/build-app.sh   # builds Blood daemon + SwiftUI app into btether.app
 open btether.app
 ```
 
-The app shows the main window on launch (pass `--background` or close the window to keep only the menu bar item). It supervises the bundled daemon and stops it on quit. Config: `~/.config/btether/config`; commands: `~/.config/btether/commands`. Caches: `~/.cache/btether/{state.tsv,threads.tsv,sms.tsv,notifs.tsv,contacts.tsv,contacts_index.tsv,transfers.tsv,runlog.tsv,albumart.img,attachments/}` written atomically with 0600 permissions; downloads go to `~/Downloads`.
+`btether.app` launches as a menu-bar-only single process; Open btether launches the helper window on demand. Quit btether from the menu-bar popover stops the daemon and exits. Config: `~/.config/btether/config`; commands: `~/.config/btether/commands`. Caches: `~/.cache/btether/{state.tsv,threads.tsv,sms.tsv,notifs.tsv,contacts.tsv,contacts_index.tsv,transfers.tsv,runlog.tsv,albumart.img,attachments/}` written atomically with 0600 permissions; downloads go to `~/Downloads`.
 
 ## Still not at one-to-one Tether parity
 
@@ -111,6 +117,6 @@ The app shows the main window on launch (pass `--background` or close the window
 ## Honest notes
 
 - Tether is GPL-2.0; this project follows the same license and reads the user's existing Tether pairing files.
-- The SwiftUI app is ~22 MB menu-bar idle (daemon ~7.5 MB) and ~52 MB with the main window open (daemon stays ~7.5 MB); window close releases the hosting view and heavy caches, returning to idle footprint.
+- Idle footprint is ~15 MB in a single process (Blood daemon + AppKit status item). A minimal empty AppKit status-item process alone measures ~10–11 MB on this macOS, so under 10 MB is not achievable with a native menu-bar app; the main-window helper adds ~33 MB only while open. After opening the popover once, AppKit caches keep ~26 MB until relaunch.
 - The daemon is single-threaded: incoming payload fetch and outgoing `sendfile` still run synchronously in the event loop, so a transfer can delay other packets/control replies until it finishes.
 - If the phone is asleep/off Wi-Fi it shows “Waiting for phone”; it reconnects on UDP discovery or outbound dial when reachable.

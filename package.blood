@@ -7,7 +7,7 @@ Package {
         common: Link {
             c_sources: ["kdc_tls.m"]
             c_flags: ["-fobjc-arc"]
-            frameworks: ["Security", "CoreFoundation", "AppKit", "CoreAudio", "AudioToolbox", "ApplicationServices", "CoreGraphics", "Carbon"]
+            frameworks: ["Security", "CoreFoundation", "AppKit", "CoreAudio", "AudioToolbox", "ApplicationServices", "CoreGraphics", "Carbon", "UserNotifications", "QuartzCore"]
         }
     }
 }

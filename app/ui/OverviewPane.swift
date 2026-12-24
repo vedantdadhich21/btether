@@ -72,6 +72,10 @@ struct OverviewPane: View {
 
             heroCard
 
+            if model.callState == "ringing" {
+                callCard
+            }
+
             NowPlayingCard()
                 .environmentObject(model)
 
@@ -167,8 +171,39 @@ struct OverviewPane: View {
                     if model.supportsLock {
                         GlassCircleButton(title: "Lock", systemImage: "lock.fill") { model.lockPhone() }
                     }
-                    GlassCircleButton(title: "Mute", systemImage: "speaker.slash.fill") { model.muteRinger() }
+                    if model.callState == "ringing" {
+                        GlassCircleButton(title: "Mute", systemImage: "speaker.slash.fill") { model.muteRinger() }
+                    }
                 }
+            }
+        }
+    }
+
+    private var callCard: some View {
+        GlassCard(padding: 14, radius: 18) {
+            HStack(spacing: 12) {
+                ZStack {
+                    Circle().fill(Theme.warning.opacity(0.18))
+                    Image(systemName: "phone.arrow.down.left.fill")
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(Theme.warning)
+                }
+                .frame(width: 38, height: 38)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Incoming call")
+                        .font(.subheadline.weight(.semibold))
+                    Text(model.state["call_who"]?.isEmpty == false ? (model.state["call_who"] ?? "") : "Your phone is ringing")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer()
+                Button {
+                    model.muteRinger()
+                } label: {
+                    Label("Mute Ringer", systemImage: "speaker.slash.fill")
+                }
+                .buttonStyle(PillButtonStyle(prominent: true))
             }
         }
     }
@@ -244,8 +279,10 @@ struct OverviewPane: View {
                     model.lockPhone()
                 }
             }
-            QuickActionTile(title: "Mute Ringer", subtitle: "Silence incoming call", systemImage: "speaker.slash.fill", tint: Theme.warning) {
-                model.muteRinger()
+            if model.callState == "ringing" {
+                QuickActionTile(title: "Mute Ringer", subtitle: "Silence incoming call", systemImage: "speaker.slash.fill", tint: Theme.warning) {
+                    model.muteRinger()
+                }
             }
             QuickActionTile(title: "Send Clipboard", subtitle: "Mac to phone", systemImage: "doc.on.clipboard", tint: Theme.accent) {
                 model.sendClipboard()
