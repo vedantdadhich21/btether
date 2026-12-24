@@ -47,7 +47,7 @@ Built with `swiftc` (`app/ui/*.swift`) into `btether.app`; no Electron/Qt/WebVie
 
 ### Notifications
 - Incoming notifications cached (`notifs.tsv`), cancels remove entries, silent sync stored without banners.
-- **Native notifications owned by btether.app** (`UserNotifications`, app icon and name) — no more Script Editor/osascript attribution. The daemon queues alerts in `alerts.tsv`; the app polls `alerts`, posts banners/sounds, and acknowledges with `clearalerts`. Ping, phone notifications, calls, shared text/links, and received files use this queue. byte-count-only logs.
+- **Native notifications owned by btether.app** (app icon and name) — no more Script Editor/osascript attribution. The daemon queues alerts in `alerts.tsv`; the menu-bar UI drains the queue and spawns a short-lived `btether --notify` child (same app bundle identity) to post each banner, so Notification framework memory never stays resident in the 15 MB daemon process. Ping, phone notifications, calls, shared text/links, and received files use this queue. Byte-count-only logs.
 - **Live verified**: active notifications from Cherrygram/Snapchat received and shown in UI; lock capability parsed from peer identity (814 bytes of phone capabilities).
 - Inline reply (`kdeconnect.notification.reply`) and dismiss (`kdeconnect.notification.request` cancel) from UI/CLI; mock-verified.
 - Active notification request and manual Refresh.

@@ -49,6 +49,7 @@ extern service Kdc {
     fn ui_init(name: [u8]) -> i32 = "bt_ui_init"
     fn ui_update(connected: i32, peer: [u8], ip: [u8], battery: [u8], charging: i32, signal: [u8], title: [u8], artist: [u8], playing: i32, art: [u8], callwho: [u8], callstate: i32, canlock: i32) -> i32 = "bt_ui_update"
     fn ui_pump() -> i32 = "bt_ui_pump"
+    fn post_notify(title: [u8], msg: [u8]) -> i32 = "bt_post_native_notification"
 }
 
 priv const IDENTITY_EXTRA: str = "\"incomingCapabilities\":[\"kdeconnect.ping\",\"kdeconnect.clipboard\",\"kdeconnect.clipboard.connect\",\"kdeconnect.notification\",\"kdeconnect.notification.request\",\"kdeconnect.notification.reply\",\"kdeconnect.battery\",\"kdeconnect.connectivity_report\",\"kdeconnect.telephony\",\"kdeconnect.share.request\",\"kdeconnect.share.request.update\",\"kdeconnect.findmyphone.request\",\"kdeconnect.sms.messages\",\"kdeconnect.sms.attachment_file\",\"kdeconnect.mpris\",\"kdeconnect.contacts.response_uids_timestamps\",\"kdeconnect.contacts.response_vcards\",\"kdeconnect.sftp\",\"kdeconnect.runcommand\",\"kdeconnect.runcommand.request\",\"kdeconnect.lock\",\"kdeconnect.systemvolume\",\"kdeconnect.systemvolume.request\",\"kdeconnect.mousepad.request\",\"kdeconnect.mousepad.keyboardstate\",\"kdeconnect.mousepad.echo\",\"kdeconnect.presenter\",\"kdeconnect.mpris.request\"],\"outgoingCapabilities\":[\"kdeconnect.lock\",\"kdeconnect.ping\",\"kdeconnect.clipboard\",\"kdeconnect.clipboard.connect\",\"kdeconnect.notification\",\"kdeconnect.notification.request\",\"kdeconnect.notification.reply\",\"kdeconnect.battery\",\"kdeconnect.share.request\",\"kdeconnect.findmyphone.request\",\"kdeconnect.mpris.request\",\"kdeconnect.mpris\",\"kdeconnect.systemvolume.request\",\"kdeconnect.systemvolume\",\"kdeconnect.sms.request\",\"kdeconnect.sms.request_conversations\",\"kdeconnect.sms.request_conversation\",\"kdeconnect.sms.request_attachment\",\"kdeconnect.contacts.request_all_uids_timestamps\",\"kdeconnect.contacts.request_vcards_by_uid\",\"kdeconnect.telephony.request_mute\",\"kdeconnect.sftp.request\",\"kdeconnect.runcommand\",\"kdeconnect.runcommand.output\",\"kdeconnect.lock.request\",\"kdeconnect.mousepad.keyboardstate\",\"kdeconnect.mousepad.echo\"]"
@@ -1937,6 +1938,12 @@ pub fn main() -> u8 {
         let args: Vec<str> = std.os.args()
         if args.len() > 0u64 {
             let cmd: str = args.get(0) ?? ""
+            if cmd == "--notify" {
+                let nt: str = args.get(1) ?? "btether"
+                let nb: str = args.get(2) ?? ""
+                let _ = Kdc.post_notify(nt, nb)
+                return 0u8
+            }
             if cmd == "smslist" {
                 let t: str = read_file("$home/.cache/btether/sms.tsv")
                 if t.is_empty() {

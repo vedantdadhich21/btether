@@ -23,7 +23,6 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <Security/SecureTransport.h>
 #import <Cocoa/Cocoa.h>
-#import <UserNotifications/UserNotifications.h>
 #include <Security/Security.h>
 #include <CoreAudio/CoreAudio.h>
 #include <AudioToolbox/AudioToolbox.h>
@@ -1364,7 +1363,7 @@ int bt_mousepad(double dx, double dy, double x, double y, int has_xy,
 }
 @end
 
-@interface BTUI : NSObject <UNUserNotificationCenterDelegate, NSPopoverDelegate>
+@interface BTUI : NSObject <NSPopoverDelegate>
 @property (nonatomic, strong) NSStatusItem *statusItem;
 @property (nonatomic, strong) NSPopover *popover;
 @property (nonatomic, strong) NSView *rootView;
@@ -1542,25 +1541,6 @@ static NSView *bt_card(NSStackView *content, CGFloat radius) {
 - (void)lockPhone:(id)sender { [self sendCtl:@"lock"]; }
 - (void)mediaToggle:(id)sender { [self sendCtl:@"media\ttoggle"]; }
 - (void)mediaNext:(id)sender { [self sendCtl:@"media\tnext"]; }
-
-- (void)requestNotificationAuth {
-    if (self.authRequested) return;
-    if (NSBundle.mainBundle.bundleIdentifier == nil) return;
-    self.authRequested = YES;
-    UNUserNotificationCenter *c = [UNUserNotificationCenter currentNotificationCenter];
-    c.delegate = self;
-    [c requestAuthorizationWithOptions:(UNAuthorizationOptionAlert | UNAuthorizationOptionSound) completionHandler:^(BOOL granted, NSError *err) {
-        self.notificationsReady = YES;
-    }];
-}
-
-- (void)userNotificationCenter:(UNUserNotificationCenter *)center willPresentNotification:(UNNotification *)notification withCompletionHandler:(void (^)(UNNotificationPresentationOptions))completionHandler {
-    completionHandler(UNNotificationPresentationOptionBanner | UNNotificationPresentationOptionSound);
-}
-
-- (void)userNotificationCenter:(UNUserNotificationCenter *)center didReceiveNotificationResponse:(UNNotificationResponse *)response withCompletionHandler:(void (^)(void))completionHandler {
-    completionHandler();
-}
 
 - (void)showPopover:(id)sender {
     if (self.popover.isShown) {
@@ -1840,26 +1820,26 @@ static NSView *bt_card(NSStackView *content, CGFloat radius) {
     NSDictionary *attrs = [fm attributesOfItemAtPath:path error:nil];
     if (!attrs || [attrs[NSFileSize] unsignedLongLongValue] == 0) return;
     if (NSBundle.mainBundle.bundleIdentifier == nil) return;
-    if (!self.notificationsReady) { [self requestNotificationAuth]; return; }
     NSString *raw = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
     if (!raw.length) return;
     [@"" writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
-    UNUserNotificationCenter *center = [UNUserNotificationCenter currentNotificationCenter];
+    NSString *exe = NSBundle.mainBundle.executablePath;
+    if (!exe.length) return;
     for (NSString *line in [raw componentsSeparatedByString:@"\n"]) {
         if (!line.length) continue;
         NSArray<NSString *> *parts = [line componentsSeparatedByString:@"\t"];
         if (parts.count < 2) continue;
-        NSString *ident = parts[0];
         NSString *title = parts[1];
         NSString *body = parts.count > 2 ? [[parts subarrayWithRange:NSMakeRange(2, parts.count - 2)] componentsJoinedByString:@"\t"] : @"";
         if (!title.length) title = @"btether";
-        UNMutableNotificationContent *content = [[UNMutableNotificationContent alloc] init];
-        content.title = title;
-        content.body = body ?: @"";
-        content.sound = [UNNotificationSound defaultSound];
-        UNTimeIntervalNotificationTrigger *trig = [UNTimeIntervalNotificationTrigger triggerWithTimeInterval:0.1 repeats:NO];
-        UNNotificationRequest *req = [UNNotificationRequest requestWithIdentifier:[NSString stringWithFormat:@"bt-%@-%f", ident, [NSDate.date timeIntervalSince1970]] content:content trigger:trig];
-        [center addNotificationRequest:req withCompletionHandler:nil];
+        NSTask *t = [[NSTask alloc] init];
+        t.executableURL = [NSURL fileURLWithPath:exe];
+        t.arguments = @[@"--notify", title, body ?: @""];
+        t.standardOutput = [NSFileHandle fileHandleWithNullDevice];
+        t.standardError = [NSFileHandle fileHandleWithNullDevice];
+        t.terminationHandler = ^(NSTask *task) {};
+        NSError *err = nil;
+        [t launchAndReturnError:&err];
     }
 }
 
@@ -1931,4 +1911,24 @@ int bt_ui_pump(void) {
         [g_bt_ui pump];
     }
     return 1;
+}
+
+
+int bt_post_native_notification(const char *title, size_t tlen, const char *msg, size_t mlen) {
+    @autoreleasepool {
+        [NSApplication sharedApplication];
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        NSUserNotification *n = [[NSUserNotification alloc] init];
+        n.title = title && tlen ? [[NSString alloc] initWithBytes:title length:tlen encoding:NSUTF8StringEncoding] : @"btether";
+        n.informativeText = msg && mlen ? [[NSString alloc] initWithBytes:msg length:mlen encoding:NSUTF8StringEncoding] : @"";
+        n.soundName = NSUserNotificationDefaultSoundName;
+        NSUserNotificationCenter *c = [NSUserNotificationCenter defaultUserNotificationCenter];
+        c.delegate = (id<NSUserNotificationCenterDelegate>)g_bt_ui;
+        [c deliverNotification:n];
+        NSDate *end = [NSDate dateWithTimeIntervalSinceNow:0.8];
+        while ([end timeIntervalSinceNow] > 0) {
+            [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+        }
+        return 0;
+    }
 }
