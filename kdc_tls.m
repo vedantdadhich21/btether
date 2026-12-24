@@ -1760,10 +1760,15 @@ static BTUI *g_bt_ui = nil;
     NSRect wr = [self.statusItem.button.window convertRectToScreen:[self.statusItem.button convertRect:b toView:nil]];
     CGFloat x = NSMidX(wr);
     CGFloat topY = NSMinY(wr) - 4.0;
-    NSString *exe = NSBundle.mainBundle.executablePath;
+    NSString *helper = [[[NSBundle mainBundle].bundlePath stringByAppendingPathComponent:@"Contents/Library/Helpers"] stringByAppendingPathComponent:@"btether-popover"];
+    NSString *exe = [[NSFileManager defaultManager] isExecutableFileAtPath:helper] ? helper : NSBundle.mainBundle.executablePath;
     NSTask *t = [[NSTask alloc] init];
     t.executableURL = [NSURL fileURLWithPath:exe];
-    t.arguments = @[@"--popover", [NSString stringWithFormat:@"%.1f", x], [NSString stringWithFormat:@"%.1f", topY]];
+    if ([exe isEqualToString:helper]) {
+        t.arguments = @[[NSString stringWithFormat:@"%.1f", x], [NSString stringWithFormat:@"%.1f", topY]];
+    } else {
+        t.arguments = @[@"--popover", [NSString stringWithFormat:@"%.1f", x], [NSString stringWithFormat:@"%.1f", topY]];
+    }
     t.standardOutput = [NSFileHandle fileHandleWithNullDevice];
     t.standardError = [NSFileHandle fileHandleWithNullDevice];
     __weak BTUI *weakSelf = self;
@@ -1967,9 +1972,9 @@ static BTUI *g_bt_ui = nil;
         }
     }];
     (void)mon;
-    [NSApp activateIgnoringOtherApps:YES];
     self.panel.alphaValue = 0.0;
-    [self.panel makeKeyAndOrderFront:nil];
+    [self.panel orderFrontRegardless];
+    [self.panel makeKeyWindow];
     [NSAnimationContext runAnimationGroup:^(NSAnimationContext *context) {
         context.duration = 0.12;
         self.panel.animator.alphaValue = 1.0;

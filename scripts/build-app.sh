@@ -20,6 +20,9 @@ swiftc -swift-version 5 -O -parse-as-library -target arm64-apple-macos13.0 \
   -o "$HELPER/Contents/MacOS/BtetherWindow"
 cp app/AppIcon.icns "$HELPER/Contents/Resources/AppIcon.icns"
 
+clang -fobjc-arc -O2 -framework Cocoa -framework QuartzCore -framework UserNotifications \
+  -o "$APP/Contents/Library/Helpers/btether-popover" app/popover.m
+
 cat > "$HELPER/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
