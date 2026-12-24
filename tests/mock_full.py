@@ -149,6 +149,16 @@ def main():
               "kdeconnect.runcommand", "kdeconnect.mousepad.keyboardstate", "kdeconnect.lock.request"]:
         check("initial request " + t, t in types)
 
+    # Phone media state: Android requires every non-list MPRIS request to carry the exact player name.
+    p.send("kdeconnect.mpris", {"playerList": ["Spotify", "Nothing Widgets"], "supportAlbumArtPayload": True})
+    player_q = p.wait_for(lambda o: o.get("type") == "kdeconnect.mpris.request" and o.get("body", {}).get("player") == "Spotify" and o.get("body", {}).get("requestNowPlaying") is True, 5)
+    check("mpris player metadata queried per player", player_q is not None)
+    p.send("kdeconnect.mpris", {"player": "Spotify", "title": "Mock Song", "artist": "Mock Artist", "album": "Mock Album",
+                                "isPlaying": False, "pos": 10000, "length": 120000, "volume": 30,
+                                "canPlay": True, "canPause": True, "canGoNext": True, "canGoPrevious": True, "canSeek": True,
+                                "albumArtUrl": ""})
+    time.sleep(0.3); p.pump(0.2)
+
     # Mac sink list report has the default sink
     report = p.wait_for(lambda o: o.get("type") == "kdeconnect.systemvolume" and "sinkList" in o.get("body", {}))
     check("mac sink list reported", report is not None and report["body"]["sinkList"][0].get("name") == "default")
@@ -271,8 +281,26 @@ def main():
     check("mute ringer packet", mt is not None, r.stdout)
 
     r = cli("media", "toggle")
-    mp = p.wait_for(lambda o: o.get("type") == "kdeconnect.mpris.request" and o["body"].get("action") == "PlayPause", 5)
-    check("media toggle packet", mp is not None, r.stdout)
+    mp = p.wait_for(lambda o: o.get("type") == "kdeconnect.mpris.request" and o["body"].get("action") == "PlayPause" and o["body"].get("player") == "Spotify", 5)
+    check("media toggle packet carries player", r.returncode == 0 and mp is not None and mp["body"] == {"action": "PlayPause", "player": "Spotify"}, r.stdout + str(mp))
+    for cmd, action in [("play", "Play"), ("pause", "Pause"), ("next", "Next"), ("prev", "Previous")]:
+        r = cli("media", cmd)
+        ap = p.wait_for(lambda o, a=action: o.get("type") == "kdeconnect.mpris.request" and o["body"].get("action") == a and o["body"].get("player") == "Spotify", 5)
+        check("media " + cmd + " packet", ap is not None and ap["body"] == {"action": action, "player": "Spotify"}, r.stdout + str(ap))
+
+    r = cli("playervol", "55")
+    pv = p.wait_for(lambda o: o.get("type") == "kdeconnect.mpris.request" and o["body"].get("setVolume") == 55 and o["body"].get("player") == "Spotify", 5)
+    check("phone player volume carries player", pv is not None and pv["body"] == {"setVolume": 55, "player": "Spotify"}, r.stdout + str(pv))
+
+    r = cli("seek", "15000")
+    sp = p.wait_for(lambda o: o.get("type") == "kdeconnect.mpris.request" and o["body"].get("SetPosition") == 25000 and o["body"].get("player") == "Spotify", 5)
+    check("seek sends absolute SetPosition with player", sp is not None and sp["body"] == {"SetPosition": 25000, "player": "Spotify"}, r.stdout + str(sp))
+
+    # Incremental MPRIS update (only isPlaying) must keep title/artist and update state.
+    p.send("kdeconnect.mpris", {"player": "Spotify", "isPlaying": True})
+    time.sleep(0.4)
+    st2 = cli("status").stdout
+    check("partial mpris update keeps track and flips playing", "media=Mock Song — Mock Artist (playing)" in st2, st2)
 
     r = cli("ring")
     fm = p.wait_for(lambda o: o.get("type") == "kdeconnect.findmyphone.request", 5)

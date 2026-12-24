@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -113,13 +114,11 @@ static int bt_wait_io(int fd, short events, int ms) {
 
 static OSStatus bt_drive_handshake(SSLContextRef ctx, int fd, int timeout_ms) {
     OSStatus st = errSSLWouldBlock;
-    int waited = 0;
+    CFAbsoluteTime start = CFAbsoluteTimeGetCurrent();
     while (st == errSSLWouldBlock || st == errSSLPeerAuthCompleted || st == errSSLClientCertRequested) {
-        if (waited > timeout_ms) return errSSLWouldBlock;
+        if ((CFAbsoluteTimeGetCurrent() - start) * 1000.0 > (double)timeout_ms) return errSSLWouldBlock;
         st = SSLHandshake(ctx);
-        if (st == errSSLWouldBlock) {
-            if (bt_wait_io(fd, POLLIN, 50) == 0) waited += 50;
-        }
+        if (st == errSSLWouldBlock) bt_wait_io(fd, POLLIN, 50);
     }
     return st;
 }
@@ -341,7 +340,9 @@ int bt_accept(int listener_fd) {
     tv.tv_sec = 5;
     tv.tv_usec = 0;
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    CFAbsoluteTime accept_start = CFAbsoluteTimeGetCurrent();
     while (n < BT_MAX_LINE - 1) {
+        if (CFAbsoluteTimeGetCurrent() - accept_start > 8.0) { close(fd); return -3; }
         char c;
         ssize_t r = read(fd, &c, 1);
         if (r == 1) {
@@ -502,8 +503,10 @@ int bt_conn_fingerprint(int id, char *out, size_t cap) {
 
 int bt_conn_plain(int id, char *out, size_t cap) {
     if (id < 0 || id >= BT_MAX_CONN || !g_conns[id].used || !out || cap == 0) return -1;
-    snprintf(out, cap, "%s", g_conns[id].plain);
-    return g_conns[id].plain_len;
+    int n = snprintf(out, cap, "%s", g_conns[id].plain);
+    if (n < 0) return 0;
+    if ((size_t)n >= cap) return (int)(cap - 1);
+    return n;
 }
 
 int bt_conn_peer_ip(int id, char *out, size_t cap) {
@@ -561,19 +564,43 @@ int bt_ctl_listen(void) {
 
 int bt_ctl_accept(int ctl_fd) {
     int fd = accept(ctl_fd, NULL, NULL);
+    if (fd >= 0) {
+        struct timeval tv;
+        tv.tv_sec = 1;
+        tv.tv_usec = 0;
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        tv.tv_sec = 5;
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    }
     return fd;
 }
 
 int bt_ctl_client(const char *req, size_t len, char *resp, size_t cap) {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return -1;
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+    struct timeval tv;
+    tv.tv_sec = 90; tv.tv_usec = 0;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
     addr.sin_port = htons(17416);
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) { close(fd); return -1; }
-    if (write(fd, req, len) != (ssize_t)len || write(fd, "\n", 1) != 1) { close(fd); return -1; }
+    char *out = (char *)malloc(len + 1);
+    if (!out) { close(fd); return -1; }
+    memcpy(out, req, len);
+    out[len] = '\n';
+    size_t off = 0, total = len + 1;
+    while (off < total) {
+        ssize_t w = send(fd, out + off, total - off, 0);
+        if (w <= 0) { free(out); close(fd); return -1; }
+        off += (size_t)w;
+    }
+    free(out);
     size_t got = 0;
     while (got + 1 < cap) {
         ssize_t n = read(fd, resp + got, cap - 1 - got);
@@ -594,16 +621,34 @@ int bt_set_clipboard(const char *data, size_t len) {
 }
 
 int bt_ctl_read(int fd, char *buf, size_t cap) {
-    if (fd < 0 || cap == 0) return -1;
-    ssize_t n = read(fd, buf, cap);
-    return n > 0 ? (int)n : 0;
+    if (fd < 0 || cap < 2) return -1;
+    size_t got = 0;
+    CFAbsoluteTime start = CFAbsoluteTimeGetCurrent();
+    while (got + 1 < cap) {
+        if (CFAbsoluteTimeGetCurrent() - start > 0.8) break;
+        ssize_t n = read(fd, buf + got, cap - 1 - got);
+        if (n > 0) {
+            got += (size_t)n;
+            if (memchr(buf, '\n', got)) break;
+        } else {
+            break;
+        }
+    }
+    buf[got] = 0;
+    return (int)got;
 }
 
 int bt_ctl_reply(int fd, const char *data, size_t len) {
     if (fd < 0) return -1;
-    ssize_t w = write(fd, data, len);
+    size_t off = 0;
+    int ok = 0;
+    while (off < len) {
+        ssize_t w = send(fd, data + off, len - off, 0);
+        if (w <= 0) { ok = -1; break; }
+        off += (size_t)w;
+    }
     close(fd);
-    return w == (ssize_t)len ? 0 : -1;
+    return ok;
 }
 
 static void bt_as_escape(char *dst, size_t cap, const char *src, size_t len) {
@@ -624,10 +669,16 @@ int bt_notify(const char *title, size_t tlen, const char *msg, size_t mlen) {
     snprintf(script, sizeof(script), "display notification \"%s\" with title \"%s\"", em, et);
     pid_t p = fork();
     if (p == 0) {
-        execl("/usr/bin/osascript", "osascript", "-e", script, (char *)NULL);
-        _exit(1);
+        pid_t p2 = fork();
+        if (p2 == 0) {
+            for (int fd = 3; fd < 1024; fd++) close(fd);
+            execl("/usr/bin/osascript", "osascript", "-e", script, (char *)NULL);
+            _exit(1);
+        }
+        _exit(p2 > 0 ? 0 : 1);
     }
-    return p > 0 ? 0 : -1;
+    if (p > 0) { int st = 0; waitpid(p, &st, 0); return 0; }
+    return -1;
 }
 
 
@@ -660,6 +711,7 @@ int bt_pb_poll(char *out, size_t cap) {
         if (!t || t.length == 0) return 0;
         if ([t isEqualToString:g_pb_last_recv] || [t isEqualToString:g_pb_last_sent]) return 0;
         g_pb_last_sent = [t copy];
+        g_pb_last_recv = @"";
         NSData *d = [t dataUsingEncoding:NSUTF8StringEncoding];
         size_t n = d.length < cap ? (size_t)d.length : cap;
         memcpy(out, d.bytes, n);
@@ -672,12 +724,25 @@ int bt_pb_accept(const char *data, size_t len) {
         if (!g_pb_ready) bt_pb_init();
         NSString *t = [[NSString alloc] initWithBytes:data length:len encoding:NSUTF8StringEncoding];
         if (!t) return -1;
-        if ([t isEqualToString:g_pb_last_recv] || [t isEqualToString:g_pb_last_sent]) return 0;
-        g_pb_last_recv = [t copy];
-        g_pb_last_sent = [t copy];
         NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        NSString *cur = [pb stringForType:NSPasteboardTypeString];
+        if (cur && [cur isEqualToString:t]) return 0;
+        g_pb_last_recv = [t copy];
+        g_pb_last_sent = @"";
         [pb clearContents];
         [pb setString:t forType:NSPasteboardTypeString];
+        g_pb_serial = pb.changeCount;
+        return 1;
+    }
+}
+
+int bt_pb_clear(void) {
+    @autoreleasepool {
+        if (!g_pb_ready) bt_pb_init();
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        [pb clearContents];
+        g_pb_last_recv = @"";
+        g_pb_last_sent = @"";
         g_pb_serial = pb.changeCount;
         return 1;
     }
@@ -776,42 +841,54 @@ long long bt_payload_serve(const char *path, size_t plen, const char *want_fp, s
     memcpy(pbuf, path, plen); pbuf[plen] = 0;
     memcpy(wbuf, want_fp, fplen); wbuf[fplen] = 0;
 
-    struct pollfd pfd;
-    pfd.fd = g_pl_listen_fd; pfd.events = POLLIN; pfd.revents = 0;
-    int pr = poll(&pfd, 1, 30000);
-    if (pr <= 0 || !(pfd.revents & POLLIN)) {
-        close(g_pl_listen_fd); g_pl_listen_fd = -1;
-        return -3;
+    CFAbsoluteTime start = CFAbsoluteTimeGetCurrent();
+    int fd = -1;
+    SSLContextRef ctx = NULL;
+    while (CFAbsoluteTimeGetCurrent() - start < 30.0) {
+        int remain_ms = (int)((30.0 - (CFAbsoluteTimeGetCurrent() - start)) * 1000.0);
+        if (remain_ms < 0) remain_ms = 0;
+        struct pollfd pfd;
+        pfd.fd = g_pl_listen_fd; pfd.events = POLLIN; pfd.revents = 0;
+        int pr = poll(&pfd, 1, remain_ms);
+        if (pr <= 0 || !(pfd.revents & POLLIN)) break;
+        int cand = accept(g_pl_listen_fd, NULL, NULL);
+        if (cand < 0) continue;
+        bt_set_common_opts(cand);
+        int flags = fcntl(cand, F_GETFL, 0);
+        fcntl(cand, F_SETFL, flags | O_NONBLOCK);
+        SSLContextRef cctx = bt_new_tls(cand, 1);
+        if (!cctx) { close(cand); continue; }
+        OSStatus st = bt_drive_handshake(cctx, cand, 20000);
+        if (st != noErr) { SSLClose(cctx); CFRelease(cctx); close(cand); continue; }
+        char got[256];
+        bt_peer_fp(cctx, got, sizeof(got));
+        if (!bt_fp_eq(got, wbuf)) { SSLClose(cctx); CFRelease(cctx); close(cand); continue; }
+        fd = cand;
+        ctx = cctx;
+        break;
     }
-    int fd = accept(g_pl_listen_fd, NULL, NULL);
-    close(g_pl_listen_fd); g_pl_listen_fd = -1;
-    if (fd < 0) return -4;
-    bt_set_common_opts(fd);
-    int flags = fcntl(fd, F_GETFL, 0);
-    fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-
-    SSLContextRef ctx = bt_new_tls(fd, 1);
-    if (!ctx) { close(fd); return -5; }
-    OSStatus st = bt_drive_handshake(ctx, fd, 20000);
-    if (st != noErr) { SSLClose(ctx); CFRelease(ctx); close(fd); return -6; }
-
-    char got[256];
-    bt_peer_fp(ctx, got, sizeof(got));
-    if (!bt_fp_eq(got, wbuf)) {
-        SSLClose(ctx); CFRelease(ctx); close(fd); return -7;
-    }
+    close(g_pl_listen_fd);
+    g_pl_listen_fd = -1;
+    if (fd < 0 || !ctx) return -3;
 
     FILE *f = fopen(pbuf, "rb");
     if (!f) { SSLClose(ctx); CFRelease(ctx); close(fd); return -8; }
+    fseek(f, 0, SEEK_END);
+    long long fsize = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (fsize < 0) fsize = 0;
     uint8_t chunk[65536];
     long long sent = 0;
-    size_t n;
-    while ((n = fread(chunk, 1, sizeof(chunk), f)) > 0) {
-        if (bt_ssl_write_all(ctx, fd, chunk, n) != 0) { fclose(f); SSLClose(ctx); CFRelease(ctx); close(fd); return -9; }
+    int failed = 0;
+    while (sent < fsize) {
+        long long left = fsize - sent;
+        size_t want = left < (long long)sizeof(chunk) ? (size_t)left : sizeof(chunk);
+        size_t n = fread(chunk, 1, want, f);
+        if (n == 0) { failed = 1; break; }
+        if (bt_ssl_write_all(ctx, fd, chunk, n) != 0) { failed = 1; break; }
         sent += (long long)n;
     }
     fclose(f);
-    /* Flush and close gracefully so the phone receives the final record. */
     usleep(150000);
     SSLClose(ctx);
     shutdown(fd, SHUT_WR);
@@ -823,16 +900,17 @@ long long bt_payload_serve(const char *path, size_t plen, const char *want_fp, s
     }
     CFRelease(ctx);
     close(fd);
-    return sent;
+    return failed ? -9 : sent;
 }
 
 long long bt_payload_fetch(const char *host, size_t hlen, int port, long long size,
                            const char *dest, size_t dlen, const char *want_fp, size_t fplen) {
-    char hbuf[128], dbuf[4096], wbuf[256];
-    if (hlen >= sizeof(hbuf) || dlen >= sizeof(dbuf) || fplen >= sizeof(wbuf)) return -1;
+    char hbuf[128], dbuf[4096], wbuf[256], tbuf[4200];
+    if (hlen >= sizeof(hbuf) || dlen >= sizeof(dbuf) || fplen >= sizeof(wbuf) || size <= 0) return -1;
     memcpy(hbuf, host, hlen); hbuf[hlen] = 0;
     memcpy(dbuf, dest, dlen); dbuf[dlen] = 0;
     memcpy(wbuf, want_fp, fplen); wbuf[fplen] = 0;
+    if (snprintf(tbuf, sizeof(tbuf), "%s.part.%d", dbuf, (int)getpid()) >= (int)sizeof(tbuf)) return -1;
 
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return -2;
@@ -842,9 +920,16 @@ long long bt_payload_fetch(const char *host, size_t hlen, int port, long long si
     a.sin_family = AF_INET;
     a.sin_port = htons((uint16_t)port);
     if (inet_pton(AF_INET, hbuf, &a.sin_addr) != 1) { close(fd); return -3; }
-    if (connect(fd, (struct sockaddr *)&a, sizeof(a)) != 0) { close(fd); return -4; }
-    int flags = fcntl(fd, F_GETFL, 0);
-    fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    int fl0 = fcntl(fd, F_GETFL, 0);
+    fcntl(fd, F_SETFL, fl0 | O_NONBLOCK);
+    int cr = connect(fd, (struct sockaddr *)&a, sizeof(a));
+    if (cr != 0 && errno != EINPROGRESS) { close(fd); return -4; }
+    if (cr != 0) {
+        if (bt_wait_io(fd, POLLOUT, 2500) <= 0) { close(fd); return -4; }
+        int soerr = 0; socklen_t sl = sizeof(soerr);
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &sl) != 0 || soerr != 0) { close(fd); return -4; }
+    }
+    fcntl(fd, F_SETFL, fl0 | O_NONBLOCK);
 
     SSLContextRef ctx = bt_new_tls(fd, 0);
     if (!ctx) { close(fd); return -5; }
@@ -854,28 +939,40 @@ long long bt_payload_fetch(const char *host, size_t hlen, int port, long long si
     bt_peer_fp(ctx, got, sizeof(got));
     if (!bt_fp_eq(got, wbuf)) { SSLClose(ctx); CFRelease(ctx); close(fd); return -7; }
 
-    FILE *f = fopen(dbuf, "wb");
-    if (!f) { SSLClose(ctx); CFRelease(ctx); close(fd); return -8; }
+    int tfd = open(tbuf, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (tfd < 0) { SSLClose(ctx); CFRelease(ctx); close(fd); return -8; }
+    FILE *f = fdopen(tfd, "wb");
+    if (!f) { close(tfd); unlink(tbuf); SSLClose(ctx); CFRelease(ctx); close(fd); return -8; }
     uint8_t chunk[65536];
     long long recvd = 0;
+    int write_failed = 0;
+    CFAbsoluteTime last_progress = CFAbsoluteTimeGetCurrent();
     while (recvd < size) {
+        if (CFAbsoluteTimeGetCurrent() - last_progress > 90.0) break;
         size_t want = (size_t)((size - recvd) < (long long)sizeof(chunk) ? (size - recvd) : (long long)sizeof(chunk));
         size_t got_n = 0;
         OSStatus rs = SSLRead(ctx, chunk, want, &got_n);
         if (got_n > 0) {
-            fwrite(chunk, 1, got_n, f);
+            if (fwrite(chunk, 1, got_n, f) != got_n) { write_failed = 1; break; }
             recvd += (long long)got_n;
+            last_progress = CFAbsoluteTimeGetCurrent();
             continue;
         }
         if (rs == errSSLWouldBlock || rs == errSSLPeerAuthCompleted) {
-            if (bt_wait_io(fd, POLLIN, 60000) == 0) { fclose(f); SSLClose(ctx); CFRelease(ctx); close(fd); return -9; }
+            if (bt_wait_io(fd, POLLIN, 5000) == 0) {
+                if (CFAbsoluteTimeGetCurrent() - last_progress > 30.0) break;
+            }
             continue;
         }
         if (rs == errSSLClosedGraceful) break;
-        fclose(f); SSLClose(ctx); CFRelease(ctx); close(fd); return -10;
+        break;
     }
+    int flush_ok = (fflush(f) == 0 && !write_failed);
     fclose(f);
     SSLClose(ctx); CFRelease(ctx); close(fd);
+    if (write_failed || !flush_ok) { unlink(tbuf); return -11; }
+    if (recvd != size) { unlink(tbuf); return recvd > 0 ? -10 : -9; }
+    if (rename(tbuf, dbuf) != 0) { unlink(tbuf); return -12; }
     return recvd;
 }
 
@@ -898,14 +995,21 @@ int bt_append_file(const char *path, size_t plen, const char *data, size_t dlen)
 
 /* ---------- File write, shell command capture ---------- */
 int bt_write_file(const char *path, size_t plen, const char *data, size_t dlen) {
-    char buf[4096];
+    char buf[4096], tmp[4200];
     if (plen >= sizeof(buf)) return -1;
     memcpy(buf, path, plen); buf[plen] = 0;
-    FILE *f = fopen(buf, "wb");
-    if (!f) return -2;
-    size_t w = dlen ? fwrite(data, 1, dlen, f) : 0;
-    fclose(f);
-    return w == dlen ? (int)dlen : -3;
+    snprintf(tmp, sizeof(tmp), "%s.tmp.%d", buf, (int)getpid());
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) return -2;
+    size_t off = 0;
+    while (off < dlen) {
+        ssize_t w = write(fd, data + off, dlen - off);
+        if (w <= 0) { close(fd); unlink(tmp); return -3; }
+        off += (size_t)w;
+    }
+    close(fd);
+    if (rename(tmp, buf) != 0) { unlink(tmp); return -4; }
+    return (int)dlen;
 }
 
 static int g_bt_cmd_exit = 0;
@@ -917,13 +1021,16 @@ int bt_run_command(const char *cmd, size_t clen, char *out, size_t cap) {
     memcpy(c, cmd, clen); c[clen] = 0;
     FILE *p = popen(c, "r");
     free(c);
-    if (!p) return -2;
+    if (!p) { g_bt_cmd_exit = -1; if (cap > 0) out[0] = 0; return -2; }
     size_t got = 0;
-    if (cap > 1) {
-        while (got + 1 < cap) {
+    char drain[4096];
+    while (true) {
+        if (cap > 1 && got + 1 < cap) {
             size_t n = fread(out + got, 1, cap - 1 - got, p);
             if (n == 0) break;
             got += n;
+        } else {
+            if (fread(drain, 1, sizeof(drain), p) == 0) break;
         }
     }
     int rc = pclose(p);

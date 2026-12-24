@@ -55,3 +55,42 @@ test "filename sanitizer strips directories and leading dots" {
     assert sanitize_filename("../evil/a.txt") == "a.txt"
     assert sanitize_filename("....") == "ReceivedFile"
 }
+
+test "mpris action carries exact player name" {
+    provide { std.sys.Clock.Live } {
+        let pkt: str = mk_mpris_action("PlayPause", "Spotify")
+        match parse_packet(pkt) {
+            .Some(v) => {
+                assert (pkt_type(v) ?? "") == "kdeconnect.mpris.request"
+                assert (pkt_body_str(v, "action") ?? "") == "PlayPause"
+                assert (pkt_body_str(v, "player") ?? "") == "Spotify"
+            },
+            .None => assert false,
+        }
+    }
+}
+
+test "mpris player query and volume include player" {
+    provide { std.sys.Clock.Live } {
+        match parse_packet(mk_mpris_player_query("VLC")) {
+            .Some(v) => {
+                assert (pkt_body_str(v, "player") ?? "") == "VLC"
+                assert (pkt_body_bool(v, "requestNowPlaying") ?? false) == true
+                assert (pkt_body_bool(v, "requestVolume") ?? false) == true
+            },
+            .None => assert false,
+        }
+        match parse_packet(mk_mpris_set_volume(55, "VLC")) {
+            .Some(v) => {
+                assert (pkt_body_scalar_str(v, "setVolume") ?? "") == "55"
+                assert (pkt_body_str(v, "player") ?? "") == "VLC"
+            },
+            .None => assert false,
+        }
+    }
+}
+
+test "config parser keeps equals signs in values" {
+    let cfg: str = "device_name=Mac = Pro\n"
+    assert (config_get(cfg, "device_name") ?? "") == "Mac = Pro"
+}

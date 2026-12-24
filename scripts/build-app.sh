@@ -1,12 +1,14 @@
 #!/bin/sh
-# Build the Blood daemon + AppKit menu-bar wrapper into btether.app
+# Build the Blood daemon + native SwiftUI menu-bar/window app into btether.app
 set -eu
 cd "$(dirname "$0")/.."
 APP=btether.app
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 blood build --release -o "$APP/Contents/Resources/btether"
-clang -fobjc-arc -O2 -framework Cocoa -o "$APP/Contents/MacOS/btether-menubar" app/menubar.m
+swiftc -swift-version 5 -O -parse-as-library -target arm64-apple-macos13.0 \
+  -framework SwiftUI -framework AppKit -framework UniformTypeIdentifiers \
+  app/ui/*.swift -o "$APP/Contents/MacOS/btether-menubar"
 cat > "$APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -17,10 +19,11 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundleName</key><string>btether</string>
   <key>CFBundleDisplayName</key><string>btether</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.1.0</string>
+  <key>CFBundleShortVersionString</key><string>0.2.0</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>LSUIElement</key><true/>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSPrincipalClass</key><string>NSApplication</string>
 </dict>
 </plist>
 PLIST
