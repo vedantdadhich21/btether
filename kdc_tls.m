@@ -1623,7 +1623,7 @@ static void bt_draw_circle_icon(NSString *symbol, NSPoint center, CGFloat radius
         self.hitRects[row[0]] = [NSValue valueWithRect:rr];
         y += 31;
     }
-    self.frame = NSMakeRect(0, 0, W, y + 8);
+    (void)y;
 }
 @end
 
@@ -1749,14 +1749,21 @@ static BTUI *g_bt_ui = nil;
     if ([t launchAndReturnError:&err]) self.popoverTask = t;
 }
 
+- (CGFloat)preferredHeight {
+    CGFloat h = 40.0 + 136.0 + 93.0 + 8.0;
+    if (self.connected && self.callState == 1) h += 54.0;
+    if (self.connected && self.mediaTitleText.length > 0) h += 70.0;
+    return h;
+}
+
 - (void)refreshPopover {
     if (!self.popoverView) return;
-    [self.popoverView setFrame:NSMakeRect(0, 0, 344, self.popoverView.frame.size.height)];
+    CGFloat h = [self preferredHeight];
+    NSRect vf = NSMakeRect(0, 0, 344.0, h);
+    [self.popoverView setFrame:vf];
     [self.popoverView setNeedsDisplay:YES];
     [self.popoverView displayIfNeeded];
     if (self.standalone && self.panel) {
-        CGFloat h = self.popoverView.frame.size.height;
-        if (h < 100) h = 300;
         NSRect f = NSMakeRect(self.anchorX - 172.0, self.anchorTopY - h, 344.0, h);
         [self.panel setFrame:f display:YES];
     }
@@ -1783,7 +1790,7 @@ static BTUI *g_bt_ui = nil;
     if (fd < 0) return @"";
     int one = 1;
     setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
-    struct timeval tv = { 0, 350000 };
+    struct timeval tv = { 1, 200000 };
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
     struct sockaddr_in a; memset(&a, 0, sizeof(a));
@@ -1854,9 +1861,8 @@ static BTUI *g_bt_ui = nil;
     self.popoverView = [[BtPopoverView alloc] initWithFrame:NSMakeRect(0, 0, 344, 320)];
     self.popoverView.controller = self;
     [self refreshFromDaemon];
-    [self.popoverView displayIfNeeded];
-    CGFloat h = self.popoverView.frame.size.height;
-    if (h < 100) h = 320;
+    CGFloat h = [self preferredHeight];
+    [self.popoverView setFrame:NSMakeRect(0, 0, 344.0, h)];
     NSRect f = NSMakeRect(x - 172.0, topY - h, 344.0, h);
     self.panel = [[BtPopoverPanel alloc] initWithContentRect:f styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
     self.panel.opaque = NO;
@@ -1865,9 +1871,11 @@ static BTUI *g_bt_ui = nil;
     self.panel.level = NSStatusWindowLevel;
     self.panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary;
     self.panel.contentView = self.popoverView;
+    [self.popoverView setFrame:NSMakeRect(0, 0, 344.0, h)];
+    [self.panel setFrame:f display:YES];
     self.panel.delegate = self;
-    [self.panel makeKeyAndOrderFront:nil];
     [NSApp activateIgnoringOtherApps:YES];
+    [self.panel makeKeyAndOrderFront:nil];
     NSTimer *timer = [NSTimer timerWithTimeInterval:0.45 target:self selector:@selector(timerTick:) userInfo:nil repeats:YES];
     [[NSRunLoop mainRunLoop] addTimer:timer forMode:NSRunLoopCommonModes];
 }
