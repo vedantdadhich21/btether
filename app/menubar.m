@@ -34,9 +34,16 @@ static NSString *ctl(NSString *req) {
 @property (strong) NSStatusItem *item;
 @property (strong) NSMenu *menu;
 @property (strong) NSMenuItem *statusItem_entry;
+@property (strong) NSMenuItem *infoItem;
 @property (strong) NSMenuItem *pingItem;
 @property (strong) NSMenuItem *ringItem;
+@property (strong) NSMenuItem *lockItem;
+@property (strong) NSMenuItem *muteItem;
 @property (strong) NSMenuItem *mediaItem;
+@property (strong) NSMenuItem *fileItem;
+@property (strong) NSMenuItem *smsItem;
+@property (strong) NSMenuItem *replyItem;
+@property (strong) NSMenuItem *dismissItem;
 @property (strong) NSMenuItem *clipItem;
 @property (strong) NSTimer *timer;
 @property BOOL connected;
@@ -96,6 +103,9 @@ static NSString *ctl(NSString *req) {
     self.statusItem_entry = [[NSMenuItem alloc] initWithTitle:@"btether — starting…" action:nil keyEquivalent:@""];
     self.statusItem_entry.enabled = NO;
     [self.menu addItem:self.statusItem_entry];
+    self.infoItem = [[NSMenuItem alloc] initWithTitle:@"" action:nil keyEquivalent:@""];
+    self.infoItem.enabled = NO;
+    [self.menu addItem:self.infoItem];
     [self.menu addItem:[NSMenuItem separatorItem]];
 
     self.pingItem = [[NSMenuItem alloc] initWithTitle:@"Ping Phone…" action:@selector(pingPhone:) keyEquivalent:@""];
@@ -108,15 +118,49 @@ static NSString *ctl(NSString *req) {
     self.ringItem.enabled = NO;
     [self.menu addItem:self.ringItem];
 
+    self.lockItem = [[NSMenuItem alloc] initWithTitle:@"Lock Phone" action:@selector(lockPhone:) keyEquivalent:@""];
+    self.lockItem.target = self;
+    self.lockItem.enabled = NO;
+    [self.menu addItem:self.lockItem];
+
+    self.muteItem = [[NSMenuItem alloc] initWithTitle:@"Mute Phone Ringer" action:@selector(muteRinger:) keyEquivalent:@""];
+    self.muteItem.target = self;
+    self.muteItem.enabled = NO;
+    [self.menu addItem:self.muteItem];
+
     self.mediaItem = [[NSMenuItem alloc] initWithTitle:@"Play/Pause Phone Media" action:@selector(toggleMedia:) keyEquivalent:@""];
     self.mediaItem.target = self;
     self.mediaItem.enabled = NO;
     [self.menu addItem:self.mediaItem];
 
+    self.fileItem = [[NSMenuItem alloc] initWithTitle:@"Send File to Phone…" action:@selector(sendFile:) keyEquivalent:@""];
+    self.fileItem.target = self;
+    self.fileItem.enabled = NO;
+    [self.menu addItem:self.fileItem];
+
+    self.smsItem = [[NSMenuItem alloc] initWithTitle:@"Send SMS…" action:@selector(sendSMS:) keyEquivalent:@""];
+    self.smsItem.target = self;
+    self.smsItem.enabled = NO;
+    [self.menu addItem:self.smsItem];
+
+    self.replyItem = [[NSMenuItem alloc] initWithTitle:@"Reply to Latest Notification…" action:@selector(replyLatest:) keyEquivalent:@""];
+    self.replyItem.target = self;
+    self.replyItem.enabled = NO;
+    [self.menu addItem:self.replyItem];
+
+    self.dismissItem = [[NSMenuItem alloc] initWithTitle:@"Dismiss Latest Notification" action:@selector(dismissLatest:) keyEquivalent:@""];
+    self.dismissItem.target = self;
+    self.dismissItem.enabled = NO;
+    [self.menu addItem:self.dismissItem];
+
     self.clipItem = [[NSMenuItem alloc] initWithTitle:@"Send Clipboard to Phone" action:@selector(sendClipboard:) keyEquivalent:@""];
     self.clipItem.target = self;
     self.clipItem.enabled = NO;
     [self.menu addItem:self.clipItem];
+
+    NSMenuItem *downloads = [[NSMenuItem alloc] initWithTitle:@"Open Downloads Folder" action:@selector(openDownloads:) keyEquivalent:@""];
+    downloads.target = self;
+    [self.menu addItem:downloads];
 
     [self.menu addItem:[NSMenuItem separatorItem]];
     NSMenuItem *restart = [[NSMenuItem alloc] initWithTitle:@"Restart btether" action:@selector(restartDaemon:) keyEquivalent:@""];
@@ -158,19 +202,39 @@ static NSString *ctl(NSString *req) {
             [self applyState:-1 peer:@""];
         } else if ([r hasPrefix:@"connected"]) {
             self.connected = YES;
-            NSString *peer = [r stringByReplacingOccurrencesOfString:@"connected peer=" withString:@""];
+            NSArray<NSString *> *lines = [r componentsSeparatedByString:@"\n"];
+            NSString *first = lines.count > 0 ? lines[0] : @"";
+            NSString *peer = [first stringByReplacingOccurrencesOfString:@"connected peer=" withString:@""];
             self.peer = peer;
             [self applyState:1 peer:peer];
-            self.statusItem_entry.title = [NSString stringWithFormat:@"Connected — %@", peer];
+            NSString *connectedTitle = [NSString stringWithFormat:@"Connected — %@", peer];
+            if (![self.statusItem_entry.title isEqualToString:connectedTitle]) self.statusItem_entry.title = connectedTitle;
+            NSMutableArray<NSString *> *extra = [NSMutableArray array];
+            for (NSUInteger i = 1; i < lines.count; i++) {
+                NSString *l = [lines[i] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                if (l.length > 0) [extra addObject:l];
+            }
+            NSString *joined = [extra componentsJoinedByString:@" · "];
+            if (![self.infoItem.title isEqualToString:joined]) self.infoItem.title = joined;
+            BOOL shouldHide = extra.count == 0;
+            if (self.infoItem.hidden != shouldHide) self.infoItem.hidden = shouldHide;
         } else {
             self.connected = NO;
             self.peer = @"";
             [self applyState:0 peer:@""];
+            self.infoItem.title = @"";
+            self.infoItem.hidden = YES;
         }
         self.pingItem.enabled = self.connected;
         self.ringItem.enabled = self.connected;
+        self.lockItem.enabled = self.connected;
+        self.muteItem.enabled = self.connected;
         self.mediaItem.enabled = self.connected;
+        self.fileItem.enabled = self.connected;
+        self.smsItem.enabled = self.connected;
         self.clipItem.enabled = self.connected;
+        self.replyItem.enabled = self.connected;
+        self.dismissItem.enabled = self.connected;
     }
 }
 
@@ -210,6 +274,114 @@ static NSString *ctl(NSString *req) {
     NSString *clip = [[NSPasteboard generalPasteboard] stringForType:NSPasteboardTypeString];
     if (clip.length == 0) return;
     ctl([@"clip\t" stringByAppendingString:clip]);
+}
+
+- (void)lockPhone:(id)sender {
+    if (!self.connected) return;
+    ctl(@"lock");
+}
+
+- (void)muteRinger:(id)sender {
+    if (!self.connected) return;
+    ctl(@"mute");
+}
+
+- (void)sendFile:(id)sender {
+    if (!self.connected) return;
+    [NSApp activateIgnoringOtherApps:YES];
+    NSOpenPanel *panel = [NSOpenPanel openPanel];
+    panel.canChooseFiles = YES;
+    panel.canChooseDirectories = NO;
+    panel.allowsMultipleSelection = NO;
+    panel.prompt = @"Send";
+    if ([panel runModal] != NSModalResponseOK || !panel.URL) return;
+    NSString *path = panel.URL.path;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSString *resp = ctl([@"sendfile\t" stringByAppendingString:path]);
+        if (resp.length == 0 || ![resp hasPrefix:@"sent"]) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                NSAlert *a = [[NSAlert alloc] init];
+                a.messageText = @"File transfer";
+                a.informativeText = resp.length ? resp : @"No response from btether";
+                [a runModal];
+            });
+        }
+    });
+}
+
+- (void)sendSMS:(id)sender {
+    if (!self.connected) return;
+    [NSApp activateIgnoringOtherApps:YES];
+    NSAlert *a = [[NSAlert alloc] init];
+    a.messageText = @"Send SMS";
+    a.informativeText = @"Send a text message through your phone.";
+    [a addButtonWithTitle:@"Send"];
+    [a addButtonWithTitle:@"Cancel"];
+    NSView *v = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 300, 58)];
+    NSTextField *num = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 32, 300, 24)];
+    num.placeholderString = @"Phone number";
+    NSTextField *msg = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 2, 300, 24)];
+    msg.placeholderString = @"Message";
+    [v addSubview:num];
+    [v addSubview:msg];
+    a.accessoryView = v;
+    [a.window setInitialFirstResponder:num];
+    if ([a runModal] != NSAlertFirstButtonReturn) return;
+    NSString *number = [num.stringValue stringByReplacingOccurrencesOfString:@"\t" withString:@" "];
+    NSString *text = [msg.stringValue stringByReplacingOccurrencesOfString:@"\t" withString:@" "];
+    text = [text stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
+    if (number.length == 0 || text.length == 0) return;
+    ctl([NSString stringWithFormat:@"sms\t%@\t%@", number, text]);
+}
+
+- (void)replyLatest:(id)sender {
+    if (!self.connected) return;
+    NSString *pair = ctl(@"latestnotif");
+    if (pair.length == 0 || [pair isEqualToString:@"none"]) {
+        NSAlert *a = [[NSAlert alloc] init];
+        a.messageText = @"No notification to reply to";
+        [a runModal];
+        return;
+    }
+    NSArray<NSString *> *parts = [pair componentsSeparatedByString:@"\t"];
+    NSString *nid = parts.count > 0 ? parts[0] : @"";
+    NSString *rid = parts.count > 1 ? parts[1] : @"";
+    if (nid.length == 0 || rid.length == 0) {
+        NSAlert *a = [[NSAlert alloc] init];
+        a.messageText = @"This notification does not offer an inline reply";
+        [a runModal];
+        return;
+    }
+    [NSApp activateIgnoringOtherApps:YES];
+    NSAlert *a = [[NSAlert alloc] init];
+    a.messageText = @"Reply to Notification";
+    a.informativeText = @"Your reply is sent through the phone's app.";
+    [a addButtonWithTitle:@"Send"];
+    [a addButtonWithTitle:@"Cancel"];
+    NSTextField *f = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 280, 24)];
+    f.placeholderString = @"Reply";
+    a.accessoryView = f;
+    [a.window setInitialFirstResponder:f];
+    if ([a runModal] != NSAlertFirstButtonReturn) return;
+    NSString *text = [f.stringValue stringByReplacingOccurrencesOfString:@"\t" withString:@" "];
+    text = [text stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
+    if (text.length == 0) return;
+    ctl([NSString stringWithFormat:@"notifreply\t%@\t%@", nid, text]);
+}
+
+- (void)dismissLatest:(id)sender {
+    if (!self.connected) return;
+    NSString *pair = ctl(@"latestnotif");
+    if (pair.length == 0 || [pair isEqualToString:@"none"]) return;
+    NSArray<NSString *> *parts = [pair componentsSeparatedByString:@"\t"];
+    NSString *nid = parts.count > 0 ? parts[0] : @"";
+    if (nid.length == 0) return;
+    ctl([@"notifdismiss\t" stringByAppendingString:nid]);
+}
+
+- (void)openDownloads:(id)sender {
+    NSString *p = [NSHomeDirectory() stringByAppendingPathComponent:@"Downloads"];
+    [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:p]];
 }
 
 - (void)restartDaemon:(id)sender {

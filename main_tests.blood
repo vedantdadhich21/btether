@@ -30,3 +30,28 @@ test "packet builders produce parseable JSON" {
         }
     }
 }
+
+
+test "vbool accepts strings like KDE Connect Android" {
+    provide { std.sys.Clock.Live } {
+        let v: std.json.Value = parse_packet("{\"id\":1,\"type\":\"kdeconnect.telephony\",\"body\":{\"isCancel\":\"true\",\"isX\":\"false\"}}") ?? .Null
+        assert (pkt_body_bool(v, "isCancel") ?? false) == true
+        assert (pkt_body_bool(v, "isX") ?? true) == false
+    }
+}
+
+test "json quote and string array escape content" {
+    assert json_quote("a\tb\"c") == "\"a\\tb\\\"c\""
+    assert json_string_array("one\ntwo \"quoted\"\n") == "[\"one\",\"two \\\"quoted\\\"\"]"
+}
+
+test "vcard parser extracts FN and TEL" {
+    let vc: str = "BEGIN:VCARD\nFN;CHARSET=UTF-8:Alice Mock\nTEL;TYPE=CELL:+91 1234\nEND:VCARD"
+    assert vcard_value(vc, "FN") == "Alice Mock"
+    assert vcard_value(vc, "TEL") == "+91 1234"
+}
+
+test "filename sanitizer strips directories and leading dots" {
+    assert sanitize_filename("../evil/a.txt") == "a.txt"
+    assert sanitize_filename("....") == "ReceivedFile"
+}
