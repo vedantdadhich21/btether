@@ -347,8 +347,9 @@ priv fn run_daemon(peer_id_cfg: str, peer_fp_cfg: str, peer_ip_cfg: str, device_
         let bits: i32 = Kdc.poll(listener_fd, udp_fd, ctl_fd, 500)
         let now: u64 = std.sys.Clock.now() / 1_000_000u64
 
-        // Broadcast discovery every 4 seconds.
-        if now - last_bcast >= 4000u64 {
+        // Broadcast discovery only while disconnected; announcing while connected
+        // makes Android replace the connection and drop the active one.
+        if active < 0i32 && now - last_bcast >= 4000u64 {
             last_bcast = now
             let _ = Kdc.udp_send(udp_fd, "", 1716, short_id)
             if !peer_ip.is_empty() {
@@ -465,6 +466,7 @@ priv fn run_daemon(peer_id_cfg: str, peer_fp_cfg: str, peer_ip_cfg: str, device_
                         Kdc.conn_close(active)
                         active = -1
                         rx.clear()
+                        last_bcast = 0u64
                     }
                     break
                 }
