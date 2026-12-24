@@ -1485,7 +1485,7 @@ priv fn run_daemon(peer_id_cfg: str, peer_fp_cfg: str, peer_ip_cfg: str, device_
     let running: bool = true
 
     while running {
-        let bits: i32 = Kdc.poll(listener_fd, udp_fd, ctl_fd, if ui_on { 150i32 } else { 500i32 })
+        let bits: i32 = Kdc.poll(listener_fd, udp_fd, ctl_fd, if ui_on { 45i32 } else { 500i32 })
         let now: u64 = std.sys.Clock.now() / 1_000_000u64
 
         // Broadcast discovery only while disconnected; announcing while connected
