@@ -6,8 +6,7 @@
 
 | | Tether (SwiftUI) | btether (Blood) |
 |---|---:|---:|
-| Resident memory, idle | ~26 MB measured | **7.8 MB** |
-| Resident memory, connected | user-reported 50+ MB | **9.5 MB** (mock peer) |
+| Resident memory | 23 MB connected in background (Tether's published number); 50–80 MB with window open / long conversations; measured 26–38 MB RSS in this session | **6.0–7.8 MB idle, 9.5 MB connected** (mock peer) |
 | Binary | ~2.3 MB app | **272 KB** |
 | Languages | Swift + SwiftUI | Blood + small C TLS bridge |
 
@@ -82,3 +81,4 @@ MOCK RESULT: PASS
 - Tether is GPL-2.0; this project follows the same license and reuses the user's existing Tether pairing files.
 - The real phone was off the local Wi-Fi during final verification (`192.168.1.36/.38` unreachable), so connected behaviour was verified against a local mock KDE Connect peer; the daemon is left running with the real phone config and should reconnect when the phone returns.
 - `btether` is single-threaded and handles one active phone connection at a time.
+- Sensitive content is not written to logs: ping/notification/share/clipboard are logged as byte counts only. The daemon verifies the certificate fingerprint (pinned in config) and the post-TLS identity's deviceId against the pinned peer id.

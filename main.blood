@@ -201,11 +201,11 @@ priv fn ctl_request(req: str) -> str needs { btether.Kdc } {
     return std.text.from_utf8_lossy(respbuf[0..n.to_u64()])
 }
 
-priv fn handle_packet(v: std.json.Value, device_name: str) needs { btether.Kdc, std.sys.Stdio } {
+priv fn handle_packet(v: std.json.Value, device_name: str, peer_id: str) needs { btether.Kdc, std.sys.Stdio } {
     if pkt_type(v) is .Some(kind) {
         if kind == "kdeconnect.ping" {
             let msg: str = pkt_body_str(v, "message") ?? ""
-            log_line("ping: $msg")
+            log_line("ping (${msg.len} bytes)")
             if !msg.is_empty() {
                 let title: str = "btether ping"
                 let _ = Kdc.notify(title, msg)
@@ -221,7 +221,7 @@ priv fn handle_packet(v: std.json.Value, device_name: str) needs { btether.Kdc, 
             let title: str = pkt_body_str(v, "title") ?? ""
             let text: str = pkt_body_str(v, "text") ?? pkt_body_str(v, "ticker") ?? ""
             let body: str = if title.is_empty() { text.clone() } else if text.is_empty() { title.clone() } else { "$title — $text" }
-            log_line("notification [$app] $body")
+            log_line("notification [$app] (${body.len} bytes)")
             if !body.is_empty() {
                 let _ = Kdc.notify(app, body)
             }
@@ -231,28 +231,32 @@ priv fn handle_packet(v: std.json.Value, device_name: str) needs { btether.Kdc, 
             log_line("battery: $charge% charging=$chg")
         } else if kind == "kdeconnect.share.request" {
             if pkt_body_str(v, "text") is .Some(t) {
-                log_line("share text: $t")
+                log_line("share text (${t.len} bytes)")
                 let _ = Kdc.notify("shared from $device_name", t)
             } else if pkt_body_str(v, "filename") is .Some(f) {
                 log_line("share file offered: $f")
             }
         } else if kind == "kdeconnect.telephony" {
             let ev: str = pkt_body_str(v, "event") ?? ""
-            let who: str = pkt_body_str(v, "phoneNumber") ?? pkt_body_str(v, "contactName") ?? ""
-            log_line("telephony: $ev $who")
+            log_line("telephony event: $ev")
         } else if kind == "kdeconnect.pair" {
             let wants: bool = pkt_body_bool(v, "pair") ?? false
             log_line("pair packet (wantsPair=$wants)")
         } else if kind == "kdeconnect.identity" {
             let name: str = pkt_body_str(v, "deviceName") ?? "device"
-            log_line("peer identity: $name")
+            let did: str = pkt_body_str(v, "deviceId") ?? ""
+            if !peer_id.is_empty() && did != peer_id {
+                log_line("reject identity: post-TLS deviceId does not match pinned peer")
+                return
+            }
+            log_line("peer identity: $name ($did)")
         } else {
             log_line("packet: $kind")
         }
     }
 }
 
-priv fn process_lines(mut rx: std.bytes.Bytes, device_name: str) -> bool needs { btether.Kdc, std.sys.Stdio } {
+priv fn process_lines(mut rx: std.bytes.Bytes, device_name: str, peer_id: str) -> bool needs { btether.Kdc, std.sys.Stdio } {
     loop {
         let total: u64 = rx.len()
         let nl: u64 = std.bytes.find_byte(rx.view_of(), 0u64, total, 10u8)
@@ -260,7 +264,7 @@ priv fn process_lines(mut rx: std.bytes.Bytes, device_name: str) -> bool needs {
         let line: str = rx.to_str_range(0u64, nl) ?? ""
         if !line.trim().is_empty() {
             if parse_packet(line) is .Some(v) {
-                handle_packet(v, device_name)
+                handle_packet(v, device_name, peer_id)
             }
         }
         let rem: u64 = total - nl - 1u64
@@ -454,7 +458,7 @@ priv fn run_daemon(peer_id_cfg: str, peer_fp_cfg: str, peer_ip_cfg: str, device_
                 let n: i32 = Kdc.conn_recv(active, mut recvbuf)
                 if n > 0i32 {
                     rx.push_bytes(recvbuf[0..n.to_u64()])
-                    let _ = process_lines(mut rx, device_name)
+                    let _ = process_lines(mut rx, device_name, peer_id)
                 } else {
                     if n < 0i32 {
                         log_line("disconnected")
