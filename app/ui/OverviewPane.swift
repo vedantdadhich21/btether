@@ -315,9 +315,21 @@ struct OverviewPane: View {
                                     .foregroundStyle(.secondary)
                             }
                         }
-                        Text(item.heading)
-                            .font(.subheadline.weight(.semibold))
-                            .lineLimit(1)
+                        HStack(spacing: 8) {
+                            Text(item.heading)
+                                .font(.subheadline.weight(.semibold))
+                                .lineLimit(1)
+                            if !item.code.isEmpty {
+                                Button {
+                                    model.copyText(item.code)
+                                } label: {
+                                    Text("Copy \(item.code)")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(Theme.accent)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
                         if !item.text.isEmpty {
                             Text(item.text)
                                 .font(.callout)

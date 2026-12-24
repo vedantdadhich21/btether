@@ -2021,3 +2021,86 @@ int bt_post_native_notification(const char *title, size_t tlen, const char *msg,
         return added ? 0 : -4;
     }
 }
+
+
+/* ---------- One-time verification code detection (Tether OneTimeCode rules) ---------- */
+int bt_find_otp(const char *text, size_t tlen, char *out, size_t cap) {
+    if (!text || tlen == 0 || cap < 2) return 0;
+    @autoreleasepool {
+        NSString *s = [[NSString alloc] initWithBytes:text length:tlen encoding:NSUTF8StringEncoding];
+        if (!s.length) return 0;
+        NSString *lower = s.lowercaseString;
+        NSArray<NSString *> *keywords = @[@"code", @"otp", @"verification", @"verify", @"passcode", @"password", @"pin",
+            @"one-time", @"one time", @"2fa", @"two-factor", @"authentication", @"security",
+            @"login", @"log in", @"log-in", @"sign in", @"sign-in", @"signin", @"confirm"];
+        NSMutableArray<NSNumber *> *keyPos = [NSMutableArray array];
+        for (NSString *kw in keywords) {
+            NSRange search = NSMakeRange(0, lower.length);
+            while (search.length > 0) {
+                NSRange r = [lower rangeOfString:kw options:0 range:search];
+                if (r.location == NSNotFound) break;
+                [keyPos addObject:@(r.location)];
+                NSUInteger next = r.location + r.length;
+                if (next >= lower.length) break;
+                search = NSMakeRange(next, lower.length - next);
+            }
+        }
+        if (!keyPos.count) return 0;
+
+        NSMutableArray<NSDictionary *> *cands = [NSMutableArray array];
+        NSRegularExpression *p1 = [NSRegularExpression regularExpressionWithPattern:@"\\b[A-Z]{1,3}-(\\d{4,8})\\b" options:0 error:nil];
+        for (NSTextCheckingResult *m in [p1 matchesInString:s options:0 range:NSMakeRange(0, s.length)]) {
+            NSRange g = [m rangeAtIndex:1];
+            if (g.location != NSNotFound) [cands addObject:@{@"code":[s substringWithRange:g], @"pos":@(m.range.location)}];
+        }
+        NSRegularExpression *p2 = [NSRegularExpression regularExpressionWithPattern:@"(?<![\\d.,:/])(\\d{3})[ -](\\d{3})(?![\\d:/%]|[.,]\\d)" options:0 error:nil];
+        for (NSTextCheckingResult *m in [p2 matchesInString:s options:0 range:NSMakeRange(0, s.length)]) {
+            NSRange a = [m rangeAtIndex:1], b = [m rangeAtIndex:2];
+            if (a.location != NSNotFound && b.location != NSNotFound) {
+                NSString *code = [[s substringWithRange:a] stringByAppendingString:[s substringWithRange:b]];
+                [cands addObject:@{@"code":code, @"pos":@(m.range.location)}];
+            }
+        }
+        NSRegularExpression *p3 = [NSRegularExpression regularExpressionWithPattern:@"(?<![\\d.,:/\\-])\\d{4,8}(?![\\d:/%]|[.,]\\d)" options:0 error:nil];
+        NSArray<NSString *> *currency = @[@"rs", @"rs.", @"inr", @"₹", @"$", @"usd", @"eur", @"€", @"£", @"gbp"];
+        for (NSTextCheckingResult *m in [p3 matchesInString:s options:0 range:NSMakeRange(0, s.length)]) {
+            NSString *digits = [s substringWithRange:m.range];
+            if (digits.length == 4) {
+                NSInteger y = digits.integerValue;
+                if (y >= 1950 && y <= 2099) continue;
+            }
+            NSUInteger start = m.range.location;
+            NSUInteger preStart = start > 5 ? start - 5 : 0;
+            NSString *prefix = [[s substringWithRange:NSMakeRange(preStart, start - preStart)] lowercaseString];
+            prefix = [prefix stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+            BOOL amount = NO;
+            for (NSString *cur in currency) if ([prefix hasSuffix:cur]) { amount = YES; break; }
+            if (amount) continue;
+            [cands addObject:@{@"code":digits, @"pos":@(start)}];
+        }
+        if (!cands.count) return 0;
+        NSDictionary *best = nil;
+        NSUInteger bestDist = NSUIntegerMax;
+        for (NSDictionary *c in cands) {
+            NSInteger pos = [c[@"pos"] integerValue];
+            NSUInteger minDist = NSUIntegerMax;
+            for (NSNumber *kp in keyPos) {
+                NSInteger d = labs((NSInteger)kp.integerValue - pos);
+                if ((NSUInteger)d < minDist) minDist = (NSUInteger)d;
+            }
+            if (!best || minDist < bestDist || (minDist == bestDist && pos < [best[@"pos"] integerValue])) {
+                best = c;
+                bestDist = minDist;
+            }
+        }
+        if (!best) return 0;
+        NSString *code = best[@"code"];
+        const char *u = code.UTF8String;
+        if (!u) return 0;
+        size_t n = strlen(u);
+        if (n + 1 > cap) n = cap - 1;
+        memcpy(out, u, n);
+        out[n] = 0;
+        return (int)n;
+    }
+}

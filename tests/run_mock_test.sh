@@ -12,6 +12,7 @@ MOCK_ID="mockphone1234567890abcdef"
 FP=$(openssl x509 -in tests/mock_cert.pem -outform DER | shasum -a 256 | awk '{print $1}' | python3 -c 'import sys; h=sys.stdin.read().strip(); print(":".join(h[i:i+2] for i in range(0,len(h),2)))')
 TMP=$(mktemp -d /tmp/btether-mock.XXXXXX)
 mkdir -p "$TMP/Library/Application Support/Tether" "$TMP/.config/btether" "$TMP/Downloads" "$TMP/.cache/btether"
+pbpaste > "$TMP/clipboard.bak" 2>/dev/null || true
 cp "$ORIG_HOME/Library/Application Support/Tether/identity.p12" "$TMP/Library/Application Support/Tether/"
 cp "$ORIG_HOME/Library/Application Support/Tether/identity.pass" "$TMP/Library/Application Support/Tether/"
 cp "$ORIG_HOME/Library/Application Support/Tether/certificate.pem" "$TMP/Library/Application Support/Tether/"
@@ -42,6 +43,7 @@ HOME="$TMP" ./btether stop >/dev/null 2>&1 || true
 sleep 0.5
 kill "$DPID" 2>/dev/null || true
 wait "$DPID" 2>/dev/null || true
+if [ -s "$TMP/clipboard.bak" ]; then pbcopy < "$TMP/clipboard.bak"; else pbcopy < /dev/null; fi
 if [ $RC -ne 0 ]; then
   echo "=== daemon log ==="
   cat "$TMP/daemon.log"

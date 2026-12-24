@@ -127,6 +127,16 @@ struct NotificationsPane: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     HStack(spacing: 14) {
+                        if !item.code.isEmpty {
+                            Button {
+                                model.copyText(item.code)
+                            } label: {
+                                Label("Copy Code \(item.code)", systemImage: "number.circle")
+                            }
+                            .buttonStyle(.plain)
+                            .font(.callout.weight(.semibold))
+                            .foregroundStyle(Theme.accent)
+                        }
                         if !item.replyId.isEmpty {
                             Button {
                                 expandedReplyId = item.id

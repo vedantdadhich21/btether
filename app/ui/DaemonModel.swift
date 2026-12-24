@@ -117,6 +117,7 @@ struct PhoneNotification: Identifiable, Equatable {
     let text: String
     let replyId: String
     let timeMs: Int64
+    let code: String
     var heading: String {
         if !title.isEmpty { return title }
         return app.isEmpty ? "Notification" : app
@@ -591,7 +592,8 @@ final class DaemonModel: ObservableObject {
             let text = parts[3]
             let replyId = parts.count > 4 ? parts[4] : ""
             let timeMs = parts.count > 5 ? (Int64(parts[5]) ?? 0) : 0
-            out.append(PhoneNotification(id: id, app: app, title: title, text: text, replyId: replyId, timeMs: timeMs))
+            let code = parts.count > 6 ? parts[6] : ""
+            out.append(PhoneNotification(id: id, app: app, title: title, text: text, replyId: replyId, timeMs: timeMs, code: code))
         }
         out.sort { $0.timeMs > $1.timeMs }
         return out

@@ -190,6 +190,10 @@ def main():
     p.send("kdeconnect.notification", {"id": "n2", "appName": "GoneApp", "title": "Bye", "text": "should be cancelled", "time": 1700000000001})
     p.send("kdeconnect.notification", {"id": "n2", "isCancel": True})
     p.send("kdeconnect.notification", {"id": "n3", "appName": "SyncApp", "title": "Old", "text": "silent sync", "silent": True})
+    p.send("kdeconnect.notification", {"id": "otp1", "appName": "Messages", "title": "Bank", "text": "Your verification code is 482913. Do not share it.", "time": 1700000000002})
+    time.sleep(0.6)
+    clip_now = subprocess.run(["pbpaste"], capture_output=True, text=True).stdout
+    check("OTP auto-copied to Mac clipboard", clip_now == "482913", repr(clip_now))
     p.send("kdeconnect.presenter", {"dx": 0.01, "dy": 0.02})
     p.send("kdeconnect.mousepad.request", {"dx": 0, "dy": 0, "sendAck": True})
 

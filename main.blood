@@ -51,6 +51,7 @@ extern service Kdc {
     fn ui_pump() -> i32 = "bt_ui_pump"
     fn post_notify(title: [u8], msg: [u8]) -> i32 = "bt_post_native_notification"
     fn popover_run(x: f64, top_y: f64) -> i32 = "bt_popover_run"
+    fn find_otp(text: [u8], mut out: [u8]) -> i32 = "bt_find_otp"
 }
 
 priv const IDENTITY_EXTRA: str = "\"incomingCapabilities\":[\"kdeconnect.ping\",\"kdeconnect.clipboard\",\"kdeconnect.clipboard.connect\",\"kdeconnect.notification\",\"kdeconnect.notification.request\",\"kdeconnect.notification.reply\",\"kdeconnect.battery\",\"kdeconnect.connectivity_report\",\"kdeconnect.telephony\",\"kdeconnect.share.request\",\"kdeconnect.share.request.update\",\"kdeconnect.findmyphone.request\",\"kdeconnect.sms.messages\",\"kdeconnect.sms.attachment_file\",\"kdeconnect.mpris\",\"kdeconnect.contacts.response_uids_timestamps\",\"kdeconnect.contacts.response_vcards\",\"kdeconnect.sftp\",\"kdeconnect.runcommand\",\"kdeconnect.runcommand.request\",\"kdeconnect.lock\",\"kdeconnect.systemvolume\",\"kdeconnect.systemvolume.request\",\"kdeconnect.mousepad.request\",\"kdeconnect.mousepad.keyboardstate\",\"kdeconnect.mousepad.echo\",\"kdeconnect.presenter\",\"kdeconnect.mpris.request\"],\"outgoingCapabilities\":[\"kdeconnect.lock\",\"kdeconnect.ping\",\"kdeconnect.clipboard\",\"kdeconnect.clipboard.connect\",\"kdeconnect.notification\",\"kdeconnect.notification.request\",\"kdeconnect.notification.reply\",\"kdeconnect.battery\",\"kdeconnect.share.request\",\"kdeconnect.findmyphone.request\",\"kdeconnect.mpris.request\",\"kdeconnect.mpris\",\"kdeconnect.systemvolume.request\",\"kdeconnect.systemvolume\",\"kdeconnect.sms.request\",\"kdeconnect.sms.request_conversations\",\"kdeconnect.sms.request_conversation\",\"kdeconnect.sms.request_attachment\",\"kdeconnect.contacts.request_all_uids_timestamps\",\"kdeconnect.contacts.request_vcards_by_uid\",\"kdeconnect.telephony.request_mute\",\"kdeconnect.sftp.request\",\"kdeconnect.runcommand\",\"kdeconnect.runcommand.output\",\"kdeconnect.lock.request\",\"kdeconnect.mousepad.keyboardstate\",\"kdeconnect.mousepad.echo\"]"
@@ -840,8 +841,19 @@ priv fn handle_packet(v: std.json.Value, device_name: str, peer_id: str, peer_ip
             let time_s: str = pkt_body_scalar_str(v, "time") ?? ""
             let silent: bool = pkt_body_bool(v, "silent") ?? false
             let body: str = if title.is_empty() { text.clone() } else if text.is_empty() { title.clone() } else { "$title — $text" }
+            let otp_code: str = ""
+            if !silent {
+                let ocombined: str = "$title\n$text"
+                let obuf: [u8; 32] = [0u8; 32]
+                let on: i32 = Kdc.find_otp(ocombined, mut obuf)
+                if on > 0i32 {
+                    otp_code = std.text.from_utf8_lossy(obuf[0..on.to_u64()]).clone()
+                    let _ = Kdc.pb_accept(otp_code)
+                    log_line("otp copied from notification (${otp_code.len} digits)")
+                }
+            }
             if !nid.is_empty() {
-                let line: str = "${tsv_clean(nid)}\t${tsv_clean(app)}\t${tsv_clean(title)}\t${tsv_clean(text)}\t${tsv_clean(reply_id)}\t${tsv_clean(time_s)}\n"
+                let line: str = "${tsv_clean(nid)}\t${tsv_clean(app)}\t${tsv_clean(title)}\t${tsv_clean(text)}\t${tsv_clean(reply_id)}\t${tsv_clean(time_s)}\t${otp_code}\n"
                 upsert_key_line("$cache/notifs.tsv", nid, line)
             }
             if silent {
