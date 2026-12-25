@@ -17,6 +17,7 @@ pub struct MediaState {
     pub can_next: bool,
     pub can_prev: bool,
     pub can_seek: bool,
+    pub art_url: str,
 }
 
 pub fn MediaState.new() -> MediaState {
@@ -32,6 +33,7 @@ pub fn MediaState.new() -> MediaState {
         can_next: false,
         can_prev: false,
         can_seek: false,
+        art_url: "",
     }
 }
 
@@ -267,7 +269,23 @@ priv fn media_body(m: MediaState) -> str {
     push_bool(mut out, m.can_prev)
     out.push(",\"canSeek\":")
     push_bool(mut out, m.can_seek)
-    out.push(",\"albumArtUrl\":\"\"}")
+    out.push(",\"albumArtUrl\":")
+    push_json_str(mut out, m.art_url)
+    out.push_byte('}')
+    out
+}
+
+/// KDE payload-transfer packet for album art: payloadSize/payloadTransferInfo are top-level
+/// siblings of body (the Mac fetches exactly size bytes from ip:port over a side TLS channel).
+priv fn build_art_transfer_packet(id: u64, size: i64, port: i64) -> str {
+    let out: str = ""
+    out.push("{\"id\":")
+    out.push_u64(id)
+    out.push(",\"type\":\"kdeconnect.mpris\",\"body\":{\"player\":\"btether\",\"transferringAlbumArt\":true},\"payloadSize\":")
+    out.push_i64(size)
+    out.push(",\"payloadTransferInfo\":{\"port\":")
+    out.push_i64(port)
+    out.push("}}")
     out
 }
 
@@ -283,6 +301,7 @@ priv fn media_equal(a: MediaState, b: MediaState) -> bool {
         && a.can_next == b.can_next
         && a.can_prev == b.can_prev
         && a.can_seek == b.can_seek
+        && a.art_url == b.art_url
 }
 
 // ============================================================================
@@ -413,6 +432,14 @@ priv fn dispatch_packet(mut st: State, packet: std.json.Value, mut resp: Respons
             }
             .None => {}
         }
+        match body_text(packet, "albumArtUrl") {
+            .Some(art_url) => {
+                if art_url.len() > 0u64 {
+                    resp.actions.push(action_one("media_art_request", "url", art_url))
+                }
+            }
+            .None => {}
+        }
     } else if kind == "kdeconnect.findmyphone.request" {
         resp.actions.push(action_none("ring"))
     } else {
@@ -467,6 +494,7 @@ priv fn dispatch_event(mut st: State, event: std.json.Value, mut resp: Response)
             can_next: top_bool(event, "canNext") ?? false,
             can_prev: top_bool(event, "canPrev") ?? false,
             can_seek: top_bool(event, "canSeek") ?? false,
+            art_url: top_text(event, "albumArtUrl") ?? "",
         }
         if st.media_valid && media_equal(st.media, next) { return }
         let body = media_body(next)
@@ -474,6 +502,14 @@ priv fn dispatch_event(mut st: State, event: std.json.Value, mut resp: Response)
         resp.sends.push(build_packet(pid, "kdeconnect.mpris", body))
         st.media = next
         st.media_valid = true
+    } else if kind == "media_art_offer" {
+        // Java has bound a one-shot payload listener; tell the Mac where to fetch the artwork.
+        let size = top_i64(event, "size") ?? 0i64
+        let port = top_i64(event, "port") ?? 0i64
+        if size > 0i64 && port > 0i64 && port <= 65535i64 {
+            let pid = take_id(mut st)
+            resp.sends.push(build_art_transfer_packet(pid, size, port))
+        }
     } else if kind == "transport" {
         // On a fresh Mac connection, forget what was last sent while disconnected: the
         // previous sends were dropped, so the Android side re-publishes media/battery/clipboard

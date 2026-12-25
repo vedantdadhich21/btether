@@ -29,21 +29,9 @@ OUT="$BUILD/btether-debug.apk"
 [ -f "$LIB" ] || { echo "error: $LIB not found (expected existing arm64-v8a cdylib; this script does not run blood build)" >&2; exit 1; }
 
 rm -rf "$BUILD"
-mkdir -p "$BUILD/classes" "$BUILD/dex" "$BUILD/stage/lib/arm64-v8a"
+mkdir -p "$BUILD/classes" "$BUILD/dex" "$BUILD/gen" "$BUILD/stage/lib/arm64-v8a"
 
-echo "== 1. javac (--release 8, android.jar)"
-JAVA_SOURCES=$(find "$SRC_DIR" -name '*.java' -print | sort)
-[ -n "$JAVA_SOURCES" ] || { echo "error: no Java sources under $SRC_DIR" >&2; exit 1; }
-# shellcheck disable=SC2086
-javac --release 8 -Xlint:-options -cp "$ANDROID_JAR" -d "$BUILD/classes" $JAVA_SOURCES
-
-echo "== 2. d8 (min-api 28)"
-CLASS_FILES=()
-while IFS= read -r f; do CLASS_FILES+=("$f"); done < <(find "$BUILD/classes" -name '*.class' -print | sort)
-"$BT/d8" --release --min-api 28 --lib "$ANDROID_JAR" --output "$BUILD/dex" "${CLASS_FILES[@]}"
-ls -la "$BUILD/dex"
-
-echo "== 3. aapt2 link"
+echo "== 1. aapt2 compile + link (generates R.java for resource references in Java)"
 RES_DIR="$ROOT/android/res"
 RES_ARGS=()
 if [ -d "$RES_DIR" ]; then
@@ -53,7 +41,19 @@ fi
 "$BT/aapt2" link -o "$BUILD/unsigned.apk" -I "$ANDROID_JAR" \
   --manifest "$MANIFEST" \
   --min-sdk-version 28 --target-sdk-version 36 \
-  --version-code 1 --version-name 0.1.0-v0 "${RES_ARGS[@]}"
+  --version-code 1 --version-name 0.1.0-v0 --java "$BUILD/gen" "${RES_ARGS[@]}"
+
+echo "== 2. javac (--release 8, android.jar, incl. generated R.java)"
+JAVA_SOURCES=$(find "$SRC_DIR" -name '*.java' -print | sort; find "$BUILD/gen" -name '*.java' -print | sort)
+[ -n "$JAVA_SOURCES" ] || { echo "error: no Java sources under $SRC_DIR" >&2; exit 1; }
+# shellcheck disable=SC2086
+javac --release 8 -Xlint:-options -cp "$ANDROID_JAR" -d "$BUILD/classes" $JAVA_SOURCES
+
+echo "== 3. d8 (min-api 28)"
+CLASS_FILES=()
+while IFS= read -r f; do CLASS_FILES+=("$f"); done < <(find "$BUILD/classes" -name '*.class' -print | sort)
+"$BT/d8" --release --min-api 28 --lib "$ANDROID_JAR" --output "$BUILD/dex" "${CLASS_FILES[@]}"
+ls -la "$BUILD/dex"
 
 echo "== 4. package classes.dex + lib/arm64-v8a/libbtether.so"
 cp "$BUILD/unsigned.apk" "$BUILD/stage/base.apk"

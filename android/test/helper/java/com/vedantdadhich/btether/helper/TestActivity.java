@@ -12,6 +12,10 @@ import android.app.RemoteInput;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.Paint;
 import android.graphics.drawable.Icon;
 import android.media.MediaMetadata;
 import android.media.session.MediaSession;
@@ -100,7 +104,26 @@ public class TestActivity extends Activity {
                 .putString(MediaMetadata.METADATA_KEY_ARTIST, "Test Artist")
                 .putString(MediaMetadata.METADATA_KEY_ALBUM, "Test Album")
                 .putLong(MediaMetadata.METADATA_KEY_DURATION, 180000L)
+                .putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, makeArt(title))
                 .build());
+    }
+
+    /** Distinct generated artwork per title so album-art transfer can be verified end to end. */
+    private Bitmap makeArt(String title) {
+        int size = 240;
+        Bitmap bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
+        Canvas canvas = new Canvas(bmp);
+        int hue = Math.abs(title.hashCode() % 360);
+        Paint bg = new Paint();
+        bg.setColor(Color.HSVToColor(new float[]{hue, 0.65f, 0.85f}));
+        canvas.drawRect(0, 0, size, size, bg);
+        Paint fg = new Paint(Paint.ANTI_ALIAS_FLAG);
+        fg.setColor(Color.WHITE);
+        canvas.drawCircle(size * 0.5f, size * 0.38f, size * 0.16f, fg);
+        fg.setTextSize(size * 0.11f);
+        fg.setTextAlign(Paint.Align.CENTER);
+        canvas.drawText(title, size * 0.5f, size * 0.78f, fg);
+        return bmp;
     }
 
     private void state(int st, long pos) {

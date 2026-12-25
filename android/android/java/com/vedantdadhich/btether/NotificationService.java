@@ -7,6 +7,8 @@ import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.media.MediaMetadata;
 import android.media.session.MediaController;
 import android.media.session.MediaSessionManager;
@@ -15,6 +17,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.net.Uri;
 import android.provider.Settings;
 import android.service.notification.NotificationListenerService;
 import android.service.notification.StatusBarNotification;
@@ -23,6 +26,11 @@ import android.util.Log;
 import org.json.JSONException;
 import org.json.JSONObject;
 
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -62,6 +70,11 @@ public class NotificationService extends NotificationListenerService {
     private MediaController currentController;
     private String lastMediaJson = "";
     private boolean mediaRegistered;
+
+    // Album artwork cache (main thread only): JPEG bytes served to the Mac on request.
+    private Bitmap lastArtBitmap;
+    private byte[] lastArtJpeg;
+    private String lastArtUrl = "";
 
     private static final class ReplyTarget {
         final String key;
@@ -558,6 +571,7 @@ public class NotificationService extends NotificationListenerService {
         ev.put("player", "btether");
         ev.put("active", mc != null);
         if (mc == null) {
+            clearArtworkCache();
             ev.put("title", "");
             ev.put("artist", "");
             ev.put("album", "");
@@ -569,12 +583,14 @@ public class NotificationService extends NotificationListenerService {
             ev.put("canNext", false);
             ev.put("canPrev", false);
             ev.put("canSeek", false);
+            ev.put("albumArtUrl", "");
             return ev;
         }
 
         String title = "";
         String artist = "";
         String album = "";
+        String artUrl = "";
         long length = 0L;
         try {
             MediaMetadata md = mc.getMetadata();
@@ -586,6 +602,7 @@ public class NotificationService extends NotificationListenerService {
                 if (artist.isEmpty()) artist = nz(md.getString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE));
                 album = nz(md.getString(MediaMetadata.METADATA_KEY_ALBUM));
                 length = md.getLong(MediaMetadata.METADATA_KEY_DURATION);
+                artUrl = ensureArtwork(md);
             }
         } catch (Throwable t) {
             Log.w(TAG, "media metadata read failed: " + t);
@@ -627,8 +644,147 @@ public class NotificationService extends NotificationListenerService {
         ev.put("canPrev", canPrev);
         ev.put("canSeek", canSeek);
         ev.put("state", st != null ? st.getState() : -1);
+        ev.put("albumArtUrl", artUrl);
         ev.put("package", nz(mc.getPackageName()));
         return ev;
+    }
+
+    // ------------------------------------------------------------------ album artwork
+
+    /** JPEG bytes of the current artwork, or null. Called from BtetherService (main thread). */
+    public static byte[] currentArtworkJpeg() {
+        NotificationService s = sInstance;
+        return s == null ? null : s.lastArtJpeg;
+    }
+
+    private void clearArtworkCache() {
+        lastArtBitmap = null;
+        lastArtJpeg = null;
+        lastArtUrl = "";
+    }
+
+    /**
+     * Returns a stable artwork identifier for the current metadata ("btether://art/<hash>"),
+     * downscaling/compressing the bitmap once per distinct artwork. The bytes themselves are
+     * served to the Mac later over the payload side channel when it asks for this URL.
+     */
+    private String ensureArtwork(MediaMetadata md) {
+        Bitmap b = readArtworkBitmap(md);
+        if (b == null) {
+            clearArtworkCache();
+            return "";
+        }
+        if (b == lastArtBitmap && lastArtJpeg != null) return lastArtUrl;
+        try {
+            Bitmap scaled = b;
+            int maxDim = Math.max(b.getWidth(), b.getHeight());
+            if (maxDim > 512) {
+                float s = 512f / maxDim;
+                scaled = Bitmap.createScaledBitmap(b,
+                        Math.max(1, (int) (b.getWidth() * s)),
+                        Math.max(1, (int) (b.getHeight() * s)), true);
+            }
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            boolean encoded = scaled.compress(Bitmap.CompressFormat.JPEG, 82, bos);
+            if (scaled != b) scaled.recycle();
+            byte[] jpeg = bos.toByteArray();
+            if (!encoded || jpeg.length == 0 || jpeg.length > 5_000_000) {
+                clearArtworkCache();
+                return "";
+            }
+            String url = "btether://art/" + sha256Hex16(jpeg);
+            lastArtBitmap = b;
+            lastArtJpeg = jpeg;
+            lastArtUrl = url;
+            Log.i(TAG, "album art ready " + url + " bytes=" + jpeg.length
+                    + " " + b.getWidth() + "x" + b.getHeight());
+            return url;
+        } catch (Throwable t) {
+            Log.w(TAG, "album art encode failed: " + t);
+            clearArtworkCache();
+            return "";
+        }
+    }
+
+    private Bitmap readArtworkBitmap(MediaMetadata md) {
+        if (md == null) return null;
+        try {
+            Bitmap b = md.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART);
+            if (b == null) b = md.getBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON);
+            if (b != null) return b;
+            String uriStr = md.getString(MediaMetadata.METADATA_KEY_ALBUM_ART_URI);
+            if (uriStr == null || uriStr.isEmpty()) {
+                uriStr = md.getString(MediaMetadata.METADATA_KEY_DISPLAY_ICON_URI);
+            }
+            if (uriStr != null && !uriStr.isEmpty()) {
+                return loadBitmapFromUri(Uri.parse(uriStr));
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "album art read failed: " + t);
+        }
+        return null;
+    }
+
+    private Bitmap loadBitmapFromUri(Uri uri) {
+        InputStream in = null;
+        try {
+            String scheme = uri.getScheme();
+            if ("http".equals(scheme) || "https".equals(scheme)) {
+                HttpURLConnection conn = (HttpURLConnection) new URL(uri.toString()).openConnection();
+                conn.setConnectTimeout(5000);
+                conn.setReadTimeout(5000);
+                in = conn.getInputStream();
+            } else {
+                in = getContentResolver().openInputStream(uri);
+            }
+            if (in == null) return null;
+            byte[] bytes = readAllLimited(in, 5_000_000);
+            if (bytes == null) return null;
+            BitmapFactory.Options bounds = new BitmapFactory.Options();
+            bounds.inJustDecodeBounds = true;
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.length, bounds);
+            int maxDim = Math.max(bounds.outWidth, bounds.outHeight);
+            int sample = 1;
+            while (maxDim / sample > 1024) sample *= 2;
+            BitmapFactory.Options opts = new BitmapFactory.Options();
+            opts.inSampleSize = sample;
+            return BitmapFactory.decodeByteArray(bytes, 0, bytes.length, opts);
+        } catch (Throwable t) {
+            Log.w(TAG, "album art uri load failed: " + t);
+            return null;
+        } finally {
+            if (in != null) {
+                try {
+                    in.close();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
+    private static byte[] readAllLimited(InputStream in, int cap) throws Exception {
+        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+        byte[] buf = new byte[65536];
+        int total = 0;
+        int n;
+        while ((n = in.read(buf)) > 0) {
+            total += n;
+            if (total > cap) return null;
+            bos.write(buf, 0, n);
+        }
+        return bos.toByteArray();
+    }
+
+    private static String sha256Hex16(byte[] data) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] d = md.digest(data);
+            StringBuilder sb = new StringBuilder(16);
+            for (int i = 0; i < 8; i++) sb.append(String.format("%02x", d[i] & 0xff));
+            return sb.toString();
+        } catch (Throwable t) {
+            return Integer.toHexString(data.length);
+        }
     }
 
     /** Blood action: media_action {action: Play|Pause|PlayPause|Next|Previous|Stop}. */

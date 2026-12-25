@@ -37,6 +37,7 @@ import java.util.Set;
 
 import javax.net.ssl.KeyManager;
 import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLServerSocket;
 import javax.net.ssl.SSLSocket;
 import javax.net.ssl.TrustManager;
 import javax.net.ssl.X509KeyManager;
@@ -186,6 +187,84 @@ public final class Transport {
         Connection c = active;
         if (c == null || c.closed) return false;
         return c.sendLine(out);
+    }
+
+    /** Callback for one-shot payload serving (album art). */
+    public interface PayloadListener {
+        /** Called synchronously after the payload socket is bound; report its port to the peer. */
+        void onListening(int port);
+
+        /** Called on the serving thread when the transfer finishes or fails. */
+        void onDone(boolean ok, String detail);
+    }
+
+    /**
+     * Serves one payload to the Mac over a one-shot TLS side channel (KDE payload transfer):
+     * the Mac connects as TLS client and verifies our AndroidKeyStore certificate fingerprint,
+     * the phone acts as TLS server and verifies the Mac client certificate against the pin.
+     * Binds synchronously on the caller thread (so the port can be announced immediately),
+     * then accepts and serves exactly one connection on a daemon thread. The Mac may connect
+     * before accept() runs — its connection waits in the listen backlog.
+     */
+    public void servePayloadAsync(byte[] data, PayloadListener listener) {
+        if (data == null || data.length == 0) {
+            listener.onDone(false, "empty payload");
+            return;
+        }
+        final SSLServerSocket server;
+        try {
+            Identity.Credentials creds = Identity.getOrCreateCredentials(app);
+            SSLContext ssl = SSLContext.getInstance("TLS");
+            ssl.init(new KeyManager[]{new AliasKeyManager(creds.alias, creds.privateKey, creds.chain)},
+                    new TrustManager[]{new PinTrustManager(app)}, new SecureRandom());
+            server = (SSLServerSocket) ssl.getServerSocketFactory().createServerSocket(0);
+            server.setSoTimeout(20000);
+            server.setNeedClientAuth(true);
+        } catch (Throwable t) {
+            Log.w(TAG, "payload bind failed: " + t);
+            listener.onDone(false, "bind failed: " + t);
+            return;
+        }
+        int port = server.getLocalPort();
+        listener.onListening(port);
+        Thread th = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                boolean ok = false;
+                String detail = "";
+                SSLSocket tls = null;
+                try {
+                    Socket raw = server.accept();
+                    tls = (SSLSocket) raw;
+                    tls.setUseClientMode(false);
+                    try {
+                        List<String> allowed = new ArrayList<>();
+                        for (String p : tls.getSupportedProtocols()) {
+                            if ("TLSv1.3".equals(p) || "TLSv1.2".equals(p)) allowed.add(p);
+                        }
+                        if (!allowed.isEmpty()) tls.setEnabledProtocols(allowed.toArray(new String[0]));
+                    } catch (Throwable ignored) {
+                    }
+                    tls.setSoTimeout(15000);
+                    tls.setTcpNoDelay(true);
+                    tls.startHandshake();
+                    OutputStream out = tls.getOutputStream();
+                    out.write(data);
+                    out.flush();
+                    ok = true;
+                    Log.i(TAG, "payload served " + data.length + " bytes to " + raw.getInetAddress());
+                } catch (Throwable t) {
+                    detail = t.toString();
+                    Log.w(TAG, "payload serve failed: " + t);
+                } finally {
+                    closeQuietly(tls);
+                    closeQuietly(server);
+                }
+                listener.onDone(ok, detail);
+            }
+        }, "btether-payload");
+        th.setDaemon(true);
+        th.start();
     }
 
     private void acceptLoop() {
@@ -607,11 +686,17 @@ public final class Transport {
 
         @Override
         public void checkClientTrusted(X509Certificate[] chain, String authType) throws CertificateException {
-            // Phone acts as TLS client; this direction is unused.
+            // Used when the phone is the TLS server (one-shot payload channel): the Mac
+            // presents its certificate as a client; enforce the same pin as the main channel.
+            verifyPeer(chain);
         }
 
         @Override
         public void checkServerTrusted(X509Certificate[] chain, String authType) throws CertificateException {
+            verifyPeer(chain);
+        }
+
+        private void verifyPeer(X509Certificate[] chain) throws CertificateException {
             if (chain == null || chain.length == 0 || chain[0] == null) {
                 throw new CertificateException("empty server certificate chain");
             }

@@ -18,7 +18,8 @@ so the Mac app works with this app instead of KDE Connect Android.
 | Clipboard | Mac → phone | Automatic; written with `ClipboardManager.setPrimaryClip` and marked as remote. |
 | Clipboard | phone → Mac | Automatic while the btether app has window focus (e.g. switch back to it), one tap on **Send clipboard** in the ongoing notification / Setup screen, or fully automatic in the background when the optional btether keyboard is selected as the default IME. Android 10+ allows background clipboard reads only for the focused app or the selected keyboard (not for ordinary apps, FGSs or accessibility services); keeping Gboard selected keeps the focused/one-tap paths. |
 | Keyboard (IME) | phone | Optional minimal QWERTY keyboard (`BtetherIme`, enable/select in the Setup screen's Keyboard section). Selecting it turns on background clipboard auto-sync; switch back to Gboard any time. |
-| Media | both ways | Phone playback state and metadata → Mac (single active player named `btether`: title, artist, album, playing, position, length, capabilities). Mac → phone `Play`, `Pause`, `PlayPause`, `Next`, `Previous`, `Stop`. Album art is not sent in v0. |
+| Media | both ways | Phone playback state and metadata → Mac (single active player named `btether`: title, artist, album, playing, position, length, capabilities, album art). Album art is downscaled to ≤512px JPEG and fetched by the Mac over the KDE payload side channel (TLS to the phone's one-shot payload listener). Mac → phone `Play`, `Pause`, `PlayPause`, `Next`, `Previous`, `Stop`. |
+| Send clipboard shortcuts | phone | Quick Settings tile ("Send clipboard", add via QS Edit) and a home-screen widget button — both launch the transparent clipboard reader without opening the app. The ongoing service notification also has a **Send clipboard** action. |
 | Battery | phone → Mac | Snapshot on every connect and updates on change (charge, charging). |
 | Find phone | Mac → phone | Plays the alarm/ringtone on the alarm stream, looping, 60 s timeout; stop from the notification's **Stop ring** action. |
 | Ping | Mac → phone | Shows a toast. |
@@ -157,6 +158,11 @@ running (same PID) after the app was removed from Recents and delivered a notifi
 afterwards, and after a reboot it autostarted via `BOOT_COMPLETED` (post-unlock) and reconnected
 to the Mac without the app ever being opened. KDE Connect Android was uninstalled from the phone
 and replaced by this app.
+Album art was verified with a real playing session: the artwork (300×300 JPEG) is fetched by
+the Mac over the payload side channel and saved as `~/.cache/btether/albumart.img` for the
+popover/window thumbnail. The QS tile service and widget provider are registered on-device;
+their tap target is the same transparent clipboard reader proven via the service notification's
+**Send clipboard** action.
 
 ## Blood on Android — findings
 
@@ -190,6 +196,8 @@ android/java/com/vedantdadhich/btether/
   Identity.java                      AndroidKeyStore EC P-256 identity + fingerprints
   BloodCore.java                     JNI declarations + envelope parsing
   ClipboardReadActivity.java         focused clipboard read trampoline
+  ClipboardTileService.java          QS tile: tap sends clipboard to the Mac
+  ClipboardWidgetProvider.java       home-screen widget button: same
   BtetherIme.java                    optional btether keyboard (IME) for background clipboard
   BootReceiver.java, AppState.java
 android/res/mipmap-*/                launcher icons

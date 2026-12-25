@@ -160,6 +160,25 @@ test "media event sends state only when changed" {
     assert st.next_id == 4u64
 }
 
+test "media album art url flows and art request/offer round trip" {
+    let st = State.new()
+    let ev = "{\"type\":\"media\",\"title\":\"Song\",\"artist\":\"Artist\",\"playing\":true,\"albumArtUrl\":\"btether://art/0123abcd\"}"
+    let r1 = on_event_bytes(mut st, ev)
+    assert r1.contains("btether://art/0123abcd")
+    assert on_event_bytes(mut st, ev) == EMPTY
+    let ev2 = "{\"type\":\"media\",\"title\":\"Song\",\"artist\":\"Artist\",\"playing\":true,\"albumArtUrl\":\"btether://art/9999\"}"
+    let r2 = on_event_bytes(mut st, ev2)
+    assert r2.contains("btether://art/9999")
+    let req = "{\"type\":\"kdeconnect.mpris.request\",\"body\":{\"player\":\"btether\",\"albumArtUrl\":\"btether://art/9999\"}}"
+    let r3 = on_packet_bytes(mut st, req)
+    assert r3 == "{\"send\":[],\"actions\":[{\"type\":\"media_art_request\",\"url\":\"btether://art/9999\"}]}"
+    let offer = "{\"type\":\"media_art_offer\",\"size\":12345,\"port\":17399}"
+    let r4 = on_event_bytes(mut st, offer)
+    assert r4 == "{\"send\":[\"{\\\"id\\\":3,\\\"type\\\":\\\"kdeconnect.mpris\\\",\\\"body\\\":{\\\"player\\\":\\\"btether\\\",\\\"transferringAlbumArt\\\":true},\\\"payloadSize\\\":12345,\\\"payloadTransferInfo\\\":{\\\"port\\\":17399}}\"],\"actions\":[]}"
+    assert on_event_bytes(mut st, "{\"type\":\"media_art_offer\",\"size\":0,\"port\":17399}") == EMPTY
+    assert st.next_id == 4u64
+}
+
 test "battery event sends only on change and clamps charge" {
     let st = State.new()
     let r1 = on_event_bytes(mut st, "{\"type\":\"battery\",\"charge\":85,\"charging\":true}")

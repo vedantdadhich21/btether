@@ -353,6 +353,44 @@ public class BtetherService extends Service implements Transport.Listener, Blood
                 case "media_state_request":
                     NotificationService.publishCurrentMedia(true);
                     break;
+                case "media_art_request": {
+                    String url = a.optString("url", "");
+                    byte[] jpeg = NotificationService.currentArtworkJpeg();
+                    Transport t = transport;
+                    if (jpeg == null) {
+                        Log.d(TAG, "media_art_request but no artwork available: " + url);
+                        break;
+                    }
+                    if (t == null) {
+                        Log.w(TAG, "media_art_request but transport unavailable");
+                        break;
+                    }
+                    final int size = jpeg.length;
+                    final String reqUrl = url;
+                    t.servePayloadAsync(jpeg, new Transport.PayloadListener() {
+                        @Override
+                        public void onListening(int port) {
+                            try {
+                                JSONObject ev = new JSONObject();
+                                ev.put("type", "media_art_offer");
+                                ev.put("size", size);
+                                ev.put("port", port);
+                                ev.put("url", reqUrl);
+                                submitEvent(ev.toString());
+                                Log.i(TAG, "album art offered port=" + port + " bytes=" + size);
+                            } catch (JSONException e) {
+                                Log.w(TAG, "media_art_offer event: " + e);
+                            }
+                        }
+
+                        @Override
+                        public void onDone(boolean ok, String detail) {
+                            Log.i(TAG, "album art payload done ok=" + ok + " bytes=" + size
+                                    + (detail == null || detail.isEmpty() ? "" : " " + detail));
+                        }
+                    });
+                    break;
+                }
                 case "ring":
                     startRing();
                     break;

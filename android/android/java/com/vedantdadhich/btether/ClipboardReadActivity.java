@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
+import android.content.Intent;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -56,24 +57,54 @@ public class ClipboardReadActivity extends Activity {
         if (handled) return;
         handled = true;
         handler.removeCallbacks(timeout);
+        String text = "";
         try {
-            String text = readClipText(this);
-            if (text != null && !text.isEmpty()) {
-                if (BtetherService.shouldIgnoreLocalClip(text)) {
-                    Log.d(TAG, "clipboard equals last Mac-set text; not echoing back");
-                } else {
-                    JSONObject ev = new JSONObject();
-                    ev.put("type", "clipboard");
-                    ev.put("text", text);
-                    BtetherService.postEvent(ev);
-                }
-            }
-        } catch (JSONException e) {
-            Log.w(TAG, "clipboard event: " + e);
+            text = readClipText(this);
         } catch (Throwable t) {
             Log.w(TAG, "clipboard read failed: " + t);
         }
+        if (text == null || text.isEmpty()) {
+            finish();
+            return;
+        }
+        if (BtetherService.shouldIgnoreLocalClip(text)) {
+            Log.d(TAG, "clipboard equals last Mac-set text; not echoing back");
+            finish();
+            return;
+        }
+        final String clipText = text;
+        if (!AppState.serviceRunning) {
+            // Tile/widget tapped while the service is stopped: restart it first (user-initiated
+            // from a foreground activity, so the FGS start is allowed), then post shortly after
+            // so BtetherService.onCreate has registered its instance.
+            try {
+                startForegroundService(new Intent(this, BtetherService.class));
+                Log.i(TAG, "started BtetherService for clipboard send");
+            } catch (Throwable t) {
+                Log.w(TAG, "could not start service for clipboard send: " + t);
+            }
+            handler.postDelayed(new Runnable() {
+                @Override
+                public void run() {
+                    postClipboard(clipText);
+                    finish();
+                }
+            }, 800L);
+            return;
+        }
+        postClipboard(clipText);
         finish();
+    }
+
+    private void postClipboard(String text) {
+        try {
+            JSONObject ev = new JSONObject();
+            ev.put("type", "clipboard");
+            ev.put("text", text);
+            BtetherService.postEvent(ev);
+        } catch (JSONException e) {
+            Log.w(TAG, "clipboard event: " + e);
+        }
     }
 
     @Override
