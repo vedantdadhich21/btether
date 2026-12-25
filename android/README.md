@@ -74,6 +74,12 @@ editing `peer_ip` again.
   acceptor (phone) runs TLS as client and presents the AndroidKeyStore client certificate.
 - There is no pairing screen yet; initial trust is manual config (`peer_fp`) + TOFU/pin on the
   phone. Do not expose port 1716 to untrusted networks until a QR/SAS pairing flow replaces it.
+- No fixed IP is required after pairing: the phone broadcasts its identity over UDP 1716 while
+  disconnected, the Mac learns its current address from the broadcast source, dials it, verifies
+  the pinned certificate, and persists the learned `peer_ip` (plus any adopted `peer_id`/`peer_fp`)
+  back to `~/.config/btether/config`. To pair a different phone, run `btether pair` on the Mac
+  (or Settings → **Pair New Phone**): pairing state is cleared, and the first btether device to
+  connect afterwards is adopted and persisted automatically.
 
 ## Build
 

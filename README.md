@@ -43,7 +43,7 @@ Requires Blood and macOS 13+ with Xcode Command Line Tools.
 Install [`android/btether-debug.apk`](android/btether-debug.apk) (arm64-v8a, Android 9+, debug-signed) on the phone, or build it with `cd android && ./build-core.sh && ./build-apk.sh`.
 
 1. Open **btether**; allow notifications, grant notification access, allow unrestricted battery, then **Start btether service**.
-2. Tap **Copy Mac config** and merge its `peer_id`, `peer_fp`, `peer_ip` lines into `~/.config/btether/config` on the Mac (literal `key=value`, no quotes). Restart `btether.app`.
+2. Tap **Copy Mac config** and merge its `peer_id`, `peer_fp`, `peer_ip` lines into `~/.config/btether/config` on the Mac (literal `key=value`, no quotes). Restart `btether.app`. Or run `btether pair` on the Mac (or Settings → **Pair New Phone**) and tap **Start btether service** on the phone — the Mac adopts the first connecting device and persists its identity/IP itself. After pairing, no fixed IP is needed: the Mac learns the phone’s current address via UDP discovery and writes it back to the config whenever DHCP changes it.
 3. Same Wi-Fi as the Mac; disable/uninstall KDE Connect Android so it does not hold port 1716.
 
 The bundled app covers notifications (mirror/reply/dismiss), clipboard both ways (plus a Quick Settings tile and home-screen widget button for one-tap sending), play/pause/next/previous media control with album art, battery, find-phone, ping and UDP discovery. The Mac daemon only sends requests the connected phone advertises support for, so with btether-android the SMS/file/SFTP/lock/mute commands answer “phone app does not support …” instead of silently doing nothing (they still work with legacy KDE Connect peers). The phone pins the first Mac certificate it completes TLS with; clear the pin in the app to pair a different Mac. Details, limitations and verification are in [`android/README.md`](android/README.md).
@@ -83,6 +83,7 @@ Works over USB debugging or wireless adb via `scripts/enable-android-clipboard-s
 ./btether notifreply <id> <text>
 ./btether notifdismiss <id>
 ./btether stop
+./btether pair
 ```
 
 ## Tests

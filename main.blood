@@ -97,6 +97,29 @@ priv fn config_get(cfg: str, key: str) -> Option<str> {
     .None
 }
 
+/// Writes one key=value line in ~/.config/btether/config (replacing the first match or
+/// appending). No-ops when the stored value already equals `val`. This is how the daemon
+/// persists a learned peer IP / adopted pairing identity so no fixed IP is ever required.
+priv fn config_set_value(home: str, key: str, val: str) needs { btether.Kdc, std.sys.Fs } {
+    let path: str = "$home/.config/btether/config"
+    let cur: str = read_file(path)
+    if (config_get(cur, key) ?? "") == val { return }
+    let out: str = ""
+    let replaced: bool = false
+    for line in cur.lines() {
+        let t: str = line.trim()
+        let eq: u64 = try { t.find("=")? } catch { NotFound { .. } => t.len }
+        if eq < t.len && t[0..eq].trim() == key && !replaced {
+            out = "$out$key=$val\n"
+            replaced = true
+        } else {
+            out = "$out$line\n"
+        }
+    }
+    if !replaced { out = "$out$key=$val\n" }
+    let _ = Kdc.write_file(path, out)
+}
+
 priv fn extract_cn(pem: str) -> str {
     let start: u64 = try { pem.find("CN=")? } catch { NotFound { .. } => return "" }
     let from: u64 = start + 3u64
@@ -1382,6 +1405,14 @@ priv fn handle_packet(v: std.json.Value, device_name: str, peer_id: str, peer_ip
             if !inc_caps.is_empty() { state_set_changed(home, "peer_incoming_caps", inc_caps) }
             let out_caps: str = caps_join(v, "outgoingCapabilities")
             if !out_caps.is_empty() { state_set_changed(home, "peer_outgoing_caps", out_caps) }
+            if peer_id.is_empty() && !did.is_empty() {
+                // Pairing adoption (first device after `btether pair`): persist identity and
+                // the address it connected from; the daemon loop syncs its in-memory peer_id.
+                state_set_changed(home, "peer_id_adopted", did)
+                config_set_value(home, "peer_id", did)
+                if !peer_ip.is_empty() { config_set_value(home, "peer_ip", peer_ip) }
+                log_line("paired device $did")
+            }
             log_line("peer identity: $name ($did) caps=${inc_caps.len} bytes")
         } else {
             log_line("packet: $kind")
@@ -1534,7 +1565,10 @@ priv fn run_daemon(peer_id_cfg: str, peer_fp_cfg: str, peer_ip_cfg: str, device_
                 } else {
                     active = out_id
                     rx.clear()
-                    if peer_fp.is_empty() { peer_fp = fp2.clone() }
+                    if peer_fp.is_empty() && !fp2.is_empty() {
+                        peer_fp = fp2.clone()
+                        config_set_value(home, "peer_fp", fp2)
+                    }
                     send_connect_burst(active, full_id, home)
                     log_line("connected to $peer_ip (outbound, fingerprint verified, ${peer_fp.len} bytes)")
                 }
@@ -1552,7 +1586,10 @@ priv fn run_daemon(peer_id_cfg: str, peer_fp_cfg: str, peer_ip_cfg: str, device_
                 if parse_packet(plain) is .Some(pv) {
                     let pid: str = pkt_body_str(pv, "deviceId") ?? ""
                     if peer_id.is_empty() || pid == peer_id {
-                        if peer_id.is_empty() { peer_id = pid.clone() }
+                        if peer_id.is_empty() && !pid.is_empty() {
+                            peer_id = pid.clone()
+                            config_set_value(home, "peer_id", pid)
+                        }
                         ok = true
                         let inc_caps2: str = caps_join(pv, "incomingCapabilities")
                         if !inc_caps2.is_empty() { state_set_changed(home, "peer_incoming_caps", inc_caps2) }
@@ -1575,9 +1612,13 @@ priv fn run_daemon(peer_id_cfg: str, peer_fp_cfg: str, peer_ip_cfg: str, device_
                     if active >= 0i32 && active != cid { Kdc.conn_close(active) }
                     active = cid
                     rx.clear()
-                    if peer_fp.is_empty() { peer_fp = fp.clone() }
+                    if peer_fp.is_empty() && !fp.is_empty() {
+                        peer_fp = fp.clone()
+                        config_set_value(home, "peer_fp", fp)
+                    }
                     let ipn: i32 = Kdc.conn_peer_ip(cid, mut ctl_fbuf)
                     if ipn > 0i32 { peer_ip = std.text.from_utf8_lossy(ctl_fbuf[0..ipn.to_u64()]).trim().clone() }
+                    if !peer_ip.is_empty() { config_set_value(home, "peer_ip", peer_ip) }
                     send_connect_burst(active, full_id, home)
                     log_line("connected from $peer_ip (fingerprint verified, ${peer_fp.len} bytes)")
                 }
@@ -1606,7 +1647,11 @@ priv fn run_daemon(peer_id_cfg: str, peer_fp_cfg: str, peer_ip_cfg: str, device_
                             if !did.is_empty() && (peer_id.is_empty() || did == peer_id) {
                                 let new_ip: bool = !peer_ip.is_empty() && peer_ip != from_ip
                                 peer_ip = from_ip.clone()
-                                let _ = new_ip
+                                if new_ip && !from_ip.is_empty() {
+                                    // DHCP changed: persist the learned address so restarts
+                                    // dial the right IP immediately (no fixed-IP reliance).
+                                    config_set_value(home, "peer_ip", from_ip)
+                                }
                                 let inc_caps3: str = caps_join(v, "incomingCapabilities")
                                 if !inc_caps3.is_empty() { state_set_changed(home, "peer_incoming_caps", inc_caps3) }
                                 let out_caps3: str = caps_join(v, "outgoingCapabilities")
@@ -1642,7 +1687,28 @@ priv fn run_daemon(peer_id_cfg: str, peer_fp_cfg: str, peer_ip_cfg: str, device_
                 let sep: u64 = try { req.find("\t")? } catch { NotFound { .. } => req.len }
                 let cmd: str = req[0..sep].trim()
                 let arg: str = if sep < req.len { req[sep + 1u64..req.len] } else { "" }
-                let resp: str = if cmd == "ping" {
+                let resp: str = if cmd == "pair" {
+                    // Enter pairing mode: forget the current phone (config + memory + live
+                    // connection). The next btether device to connect via discovery/dial is
+                    // adopted and its identity/IP/fingerprint persisted to the config.
+                    peer_id = ""
+                    peer_fp = ""
+                    peer_ip = ""
+                    if active >= 0i32 {
+                        Kdc.conn_close(active)
+                        active = -1
+                        rx.clear()
+                    }
+                    clear_presence_state(home)
+                    state_set_changed(home, "peer_id_adopted", "")
+                    config_set_value(home, "peer_id", "")
+                    config_set_value(home, "peer_fp", "")
+                    config_set_value(home, "peer_ip", "")
+                    last_bcast = 0u64
+                    last_dial = 0u64
+                    log_line("pairing mode: waiting for first btether phone to connect")
+                    "pairing mode: open btether on the new phone and tap Start; the first device to connect will be paired\n"
+                } else if cmd == "ping" {
                     if active < 0i32 { "no device connected\n" } else {
                         let _ = Kdc.conn_send(active, mk_str_body_packet("kdeconnect.ping", "message", arg))
                         "sent ping\n"
@@ -1964,6 +2030,10 @@ priv fn run_daemon(peer_id_cfg: str, peer_fp_cfg: str, peer_ip_cfg: str, device_
                 if n > 0i32 {
                     rx.push_bytes(recvbuf[0..n.to_u64()])
                     let _ = process_lines(mut rx, device_name, peer_id, peer_ip, peer_fp, active)
+                    if peer_id.is_empty() {
+                        let adopted: str = state_get(home, "peer_id_adopted")
+                        if !adopted.is_empty() { peer_id = adopted }
+                    }
                 } else {
                     if n < 0i32 {
                         log_line("disconnected")
@@ -2114,7 +2184,7 @@ pub fn main() -> u8 {
                 try { std.sys.Stdio.write_out(resp)? } catch { std.sys.IoError { .. } => return 1u8 }
                 return 0u8
             }
-            if cmd == "ping" || cmd == "clip" || cmd == "status" || cmd == "stop" || cmd == "ring" || cmd == "media" || cmd == "playervol" || cmd == "seek" || cmd == "sendfile" || cmd == "lock" || cmd == "mute" || cmd == "sftp" || cmd == "sftpinfo" || cmd == "notifdismiss" || cmd == "latestnotif" || cmd == "info" || cmd == "state" || cmd == "transfers" || cmd == "commands" || cmd == "runlog" || cmd == "about" || cmd == "sinks" || cmd == "smsget" || cmd == "syncsms" || cmd == "syncnotifs" || cmd == "reloadcommands" {
+            if cmd == "pair" || cmd == "ping" || cmd == "clip" || cmd == "status" || cmd == "stop" || cmd == "ring" || cmd == "media" || cmd == "playervol" || cmd == "seek" || cmd == "sendfile" || cmd == "lock" || cmd == "mute" || cmd == "sftp" || cmd == "sftpinfo" || cmd == "notifdismiss" || cmd == "latestnotif" || cmd == "info" || cmd == "state" || cmd == "transfers" || cmd == "commands" || cmd == "runlog" || cmd == "about" || cmd == "sinks" || cmd == "smsget" || cmd == "syncsms" || cmd == "syncnotifs" || cmd == "reloadcommands" {
                 let arg_raw: str = if args.len() > 1u64 { args.get(1) ?? "" } else { "" }
                 let arg: str = if cmd == "sendfile" && !arg_raw.starts_with("/") && !arg_raw.is_empty() {
                     try { std.sys.Fs.resolve(arg_raw)? } catch { std.sys.IoError { .. } => arg_raw.clone() }

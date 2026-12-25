@@ -77,6 +77,8 @@ struct SettingsPane: View {
                 HStack(spacing: 8) {
                     Button("Restart btether") { model.restartDaemon() }
                         .buttonStyle(PillButtonStyle())
+                    Button("Pair New Phone") { model.perform("pair") }
+                        .buttonStyle(PillButtonStyle())
                     Spacer()
                 }
                 .padding(.horizontal, 14)
