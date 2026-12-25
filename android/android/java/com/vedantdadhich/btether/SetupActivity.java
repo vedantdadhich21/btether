@@ -62,6 +62,7 @@ public class SetupActivity extends Activity {
     private EditText pinEdit;
     private CheckBox bootCheck;
     private TextView keyboardView;
+    private TextView listenerHintView;
 
     private ClipboardManager clipboardManager;
     private String deviceId = "";
@@ -256,6 +257,16 @@ public class SetupActivity extends Activity {
             @Override
             public void onClick(View v) {
                 requestIgnoreBatteryOptimization();
+            }
+        });
+        listenerHintView = mono("", 12);
+        listenerHintView.setBackgroundColor(0xFFFFFFFF);
+        listenerHintView.setPadding(sp, sp, sp, sp);
+        addWithBottom(root, listenerHintView, 8);
+        button(root, "Open App info (restricted settings help)", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                openAppInfo();
             }
         });
 
@@ -490,6 +501,13 @@ public class SetupActivity extends Activity {
         boolean nlsEnabled = NotificationService.isListenerEnabled(this);
         sb.append("Notification access: ").append(nlsEnabled ? "granted" : "NOT granted")
                 .append(" · ").append(AppState.nlsConnected ? "listener bound" : "listener not bound").append('\n');
+        if (listenerHintView != null) {
+            listenerHintView.setText(nlsEnabled
+                    ? "Notification access is on — phone notifications will appear on your Mac."
+                    : "If the notification-access switch stays off: Android blocks sideloaded apps here. "
+                            + "Tap \"Open App info\" below → ⋮ (top right) → Allow restricted settings, "
+                            + "then enable btether in Notification access again.");
+        }
         sb.append("Notifications permission: ").append(hasNotificationPermission() ? "granted" : "NOT granted").append('\n');
 
         boolean ignoring = false;
@@ -626,6 +644,16 @@ public class SetupActivity extends Activity {
             }
         } catch (Throwable t) {
             resultView.setText("Cannot show keyboard picker: " + t);
+        }
+    }
+
+    private void openAppInfo() {
+        try {
+            Intent i = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.parse("package:" + getPackageName()));
+            startActivity(i);
+        } catch (Throwable t) {
+            resultView.setText("Cannot open App info: " + t);
         }
     }
 

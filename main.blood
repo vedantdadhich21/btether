@@ -2,6 +2,8 @@ namespace btether
 
 extern service Kdc {
     fn init(p12: std.ffi.CStr, pass: std.ffi.CStr) -> i32 = "bt_init"
+    fn generate_identity(dir: [u8]) -> i32 = "bt_generate_identity"
+    fn cert_cn(path: [u8], mut out: [u8]) -> i32 = "bt_cert_cn"
     fn listener_open(port: i32) -> i32 = "bt_listener_open"
     fn udp_open(port: i32) -> i32 = "bt_udp_open"
     fn udp_send(fd: i32, ip: [u8], port: i32, data: [u8]) -> i32 = "bt_udp_send"
@@ -1464,16 +1466,38 @@ priv fn send_connect_burst(active: i32, full_id: str, home: str) needs { btether
 
 priv fn run_daemon(peer_id_cfg: str, peer_fp_cfg: str, peer_ip_cfg: str, peer_alt_cfg: str, device_name_cfg: str, device_id_cfg: str) -> u8 needs { btether.Kdc, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
     let home: str = std.sys.Env.var("HOME") ?? "/tmp"
+    // TLS identity resolution: btether's own generated identity first, then an existing
+    // Tether pairing (current users keep their pairing untouched), else generate a fresh
+    // btether identity so a standalone install needs nothing pre-installed.
+    let own_dir: str = "$home/.config/btether"
     let tether_dir: str = "$home/Library/Application Support/Tether"
-    let cert: str = read_file("$tether_dir/certificate.pem")
-    let pass: str = read_file("$tether_dir/identity.pass").trim()
+    let own_exists: bool = try { std.sys.Fs.exists("$own_dir/identity.p12")? } catch { std.sys.IoError { .. } => false }
+    let tether_exists: bool = try { std.sys.Fs.exists("$tether_dir/identity.p12")? } catch { std.sys.IoError { .. } => false }
+    let id_dir: str = if own_exists { own_dir } else if tether_exists { tether_dir } else { own_dir }
+    if !own_exists && !tether_exists {
+        log_line("no btether or Tether identity found; generating a new btether identity")
+        let gen_rc: i32 = Kdc.generate_identity(own_dir)
+        if gen_rc != 0i32 {
+            log_line("identity generation failed ($gen_rc)")
+            return 1u8
+        }
+    }
+    let cert: str = read_file("$id_dir/certificate.pem")
+    let pass: str = read_file("$id_dir/identity.pass").trim()
     let device_id: str = if device_id_cfg.is_empty() { extract_cn(cert) } else { device_id_cfg.clone() }
     if device_id.is_empty() {
-        log_line("no Tether certificate found at $tether_dir/certificate.pem")
+        // extract_cn only understands Tether's legacy cert text layout; fall back to a
+        // proper X.509 CN read (needed for freshly generated standard PEM identities).
+        let cnbuf: [u8; 128] = [0u8; 128]
+        let cnn: i32 = Kdc.cert_cn("$id_dir/certificate.pem", mut cnbuf)
+        if cnn > 0i32 { device_id = std.text.from_utf8_lossy(cnbuf[0..cnn.to_u64()]).trim().clone() }
+    }
+    if device_id.is_empty() {
+        log_line("no certificate found in $id_dir")
         return 1u8
     }
 
-    let init_rc: i32 = try { init_tls("$tether_dir/identity.p12", pass)? } catch { std.Malformed { .. } => -99 }
+    let init_rc: i32 = try { init_tls("$id_dir/identity.p12", pass)? } catch { std.Malformed { .. } => -99 }
     if init_rc != 0i32 {
         log_line("TLS identity load failed ($init_rc)")
         return 1u8

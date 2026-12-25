@@ -19,3 +19,4 @@ tests/mock.env
 /android/test/.mock-mac/
 /android/test/__pycache__/
 /android/android/debug.keystore
+/dist/

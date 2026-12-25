@@ -199,6 +199,95 @@ static int bt_slot(void) {
     return -1;
 }
 
+// Returns the CN of the first PEM certificate in a file as UTF-8 (device id extraction).
+// Blood [u8] slices arrive as (ptr, len) pairs, hence the 4-argument signature.
+int bt_cert_cn(const char *path, size_t path_len, char *out, size_t cap) {
+    if (!path || !out || cap < 2) return 0;
+    out[0] = 0;
+    NSString *pathStr = [[NSString alloc] initWithBytes:path length:path_len encoding:NSUTF8StringEncoding];
+    NSString *pem = [NSString stringWithContentsOfFile:pathStr encoding:NSUTF8StringEncoding error:nil];
+    if (!pem) return 0;
+    NSMutableString *b64 = [NSMutableString string];
+    for (NSString *rawLine in [pem componentsSeparatedByString:@"\n"]) {
+        NSString *line = [rawLine stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (line.length == 0 || [line hasPrefix:@"-----"]) continue;
+        [b64 appendString:line];
+    }
+    NSData *der = [[NSData alloc] initWithBase64EncodedString:b64 options:0];
+    if (!der) return 0;
+    SecCertificateRef cert = SecCertificateCreateWithData(NULL, (__bridge CFDataRef)der);
+    if (!cert) return 0;
+    CFStringRef cn = NULL;
+    OSStatus cnStatus = SecCertificateCopyCommonName(cert, &cn);
+    CFRelease(cert);
+    if (cnStatus != errSecSuccess || !cn) return 0;
+    NSString *s = (__bridge NSString *)cn;
+    const char *u = s.UTF8String;
+    size_t n = u ? strlen(u) : 0;
+    if (n >= cap) n = cap - 1;
+    if (u && n) memcpy(out, u, n);
+    out[n] = 0;
+    CFRelease(cn);
+    return (int)n;
+}
+
+static BOOL bt_run_openssl(NSArray<NSString *> *args) {
+    NSTask *t = [[NSTask alloc] init];
+    t.executableURL = [NSURL fileURLWithPath:@"/usr/bin/openssl"];
+    t.arguments = args;
+    t.standardOutput = [NSFileHandle fileHandleWithNullDevice];
+    t.standardError = [NSFileHandle fileHandleWithNullDevice];
+    NSError *err = nil;
+    if (![t launchAndReturnError:&err]) return NO;
+    [t waitUntilExit];
+    return t.terminationStatus == 0;
+}
+
+static NSString *bt_random_hex(int nbytes) {
+    NSMutableString *s = [NSMutableString stringWithCapacity:(NSUInteger)nbytes * 2];
+    for (int i = 0; i < nbytes; i++) {
+        uint8_t b = 0;
+        SecRandomCopyBytes(kSecRandomDefault, 1, &b);
+        [s appendFormat:@"%02x", b];
+    }
+    return s;
+}
+
+// Generates a fresh btether TLS identity (EC P-256 key + self-signed cert with CN=deviceId,
+// exported as PKCS#12) into `dir` for standalone installs without Tether. Returns 0 on success.
+int bt_generate_identity(const char *dir, size_t dlen) {
+    if (!dir || dlen == 0 || dlen >= 1024) return -1;
+    char dbuf[1024];
+    memcpy(dbuf, dir, dlen);
+    dbuf[dlen] = 0;
+    NSString *dirStr = [NSString stringWithUTF8String:dbuf];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSError *err = nil;
+    if (![fm createDirectoryAtPath:dirStr withIntermediateDirectories:YES attributes:nil error:&err]) return -2;
+    NSString *deviceId = bt_random_hex(16);
+    NSString *pass = bt_random_hex(24);
+    NSString *keyPath = [dirStr stringByAppendingPathComponent:@"key.pem"];
+    NSString *certPath = [dirStr stringByAppendingPathComponent:@"certificate.pem"];
+    NSString *p12Path = [dirStr stringByAppendingPathComponent:@"identity.p12"];
+    NSString *passPath = [dirStr stringByAppendingPathComponent:@"identity.pass"];
+    if (!bt_run_openssl(@[@"ecparam", @"-name", @"prime256v1", @"-genkey", @"-noout", @"-out", keyPath])) return -3;
+    if (!bt_run_openssl(@[@"req", @"-new", @"-x509", @"-key", keyPath, @"-out", certPath,
+                         @"-days", @"3650", @"-subj", [NSString stringWithFormat:@"/CN=%@", deviceId]])) return -4;
+    NSArray *pkcsArgs = @[@"pkcs12", @"-export", @"-legacy", @"-out", p12Path, @"-inkey", keyPath, @"-in", certPath,
+                          @"-passout", [NSString stringWithFormat:@"pass:%@", pass]];
+    if (!bt_run_openssl(pkcsArgs)) {
+        pkcsArgs = @[@"pkcs12", @"-export", @"-out", p12Path, @"-inkey", keyPath, @"-in", certPath,
+                     @"-passout", [NSString stringWithFormat:@"pass:%@", pass]];
+        if (!bt_run_openssl(pkcsArgs)) return -5;
+    }
+    if (![pass writeToFile:passPath atomically:YES encoding:NSUTF8StringEncoding error:&err]) return -6;
+    [fm removeItemAtPath:keyPath error:nil];
+    for (NSString *p in @[p12Path, passPath]) {
+        [fm setAttributes:@{NSFilePosixPermissions: @0600} ofItemAtPath:p error:nil];
+    }
+    return 0;
+}
+
 int bt_init(const char *p12_path, const char *passphrase) {
     FILE *f = fopen(p12_path, "rb");
     if (!f) return -1;

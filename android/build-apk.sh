@@ -41,7 +41,7 @@ fi
 "$BT/aapt2" link -o "$BUILD/unsigned.apk" -I "$ANDROID_JAR" \
   --manifest "$MANIFEST" \
   --min-sdk-version 28 --target-sdk-version 36 \
-  --version-code 1 --version-name 0.1.0-v0 --java "$BUILD/gen" "${RES_ARGS[@]}"
+  --version-code 1 --version-name 1.0.0 --java "$BUILD/gen" "${RES_ARGS[@]}"
 
 echo "== 2. javac (--release 8, android.jar, incl. generated R.java)"
 JAVA_SOURCES=$(find "$SRC_DIR" -name '*.java' -print | sort; find "$BUILD/gen" -name '*.java' -print | sort)

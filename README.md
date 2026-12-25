@@ -2,7 +2,15 @@
 
 KDE Connect-compatible client for macOS. Blood protocol daemon + native AppKit menu bar + on-demand SwiftUI window.
 
-Includes its own Android companion app in [`android/`](android/README.md) (Blood protocol core + thin Java glue), so the phone no longer needs KDE Connect Android. The Mac app still reuses your existing Tether pairing identity (`~/Library/Application Support/Tether/identity.p12`); switching the phone to the bundled app is a small config update, not a re-pair of the Mac.
+Includes its own Android companion app in [`android/`](android/README.md) (Blood protocol core + thin Java glue), so the phone no longer needs KDE Connect Android. The Mac app still reuses your existing Tether pairing identity (`~/Library/Application Support/Tether/identity.p12`) if you have one; otherwise it generates its own on first launch. Switching the phone to the bundled app is automatic pairing, not a re-pair of the Mac.
+
+## Install (no coding needed)
+
+**Mac:** download `btether-mac.zip` from [Releases](https://github.com/vedantdadhich21/btether/releases), unzip, move `btether.app` to Applications, then **right-click the app → Open** once (it is unsigned, so macOS warns the first time — that is expected). A menu-bar icon appears and btether creates its own identity on first launch; nothing else needs to be installed.
+
+**Android:** download `btether-android.apk` from the same release, allow installs from your browser/Files, install, open btether and follow the Setup screen top to bottom: **Start btether service**, **Grant notification access**, **Allow notifications**, **Ignore battery optimization**. If Android refuses the notification-access switch (common for sideloaded apps on Android 13+), the Setup screen shows the fix: App info → ⋮ → Allow restricted settings, then enable it again.
+
+**Pairing:** on the Mac choose **Pair New Phone** (Settings, or run `btether pair`); on the phone tap **Start btether service**. They find each other on the same Wi-Fi automatically — no IP addresses to type, ever (address changes are learned and remembered). For use across networks, add Tailscale on both devices and set `peer_alt=` (see Config).
 
 ## Features
 
