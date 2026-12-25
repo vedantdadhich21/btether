@@ -95,6 +95,22 @@ public class NotificationService extends NotificationListenerService {
         if (sInstance == this) sInstance = null;
         AppState.nlsConnected = false;
         mainHandler.post(this::unregisterMediaSessions);
+        // Self-heal: OEM battery managers and updates can drop the listener binding even though
+        // the user left notification access on. Ask the system to rebind shortly after.
+        mainHandler.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                if (!AppState.nlsConnected && sInstance == null) {
+                    try {
+                        requestRebind(new ComponentName(NotificationService.this,
+                                NotificationService.class));
+                        Log.i(TAG, "requested listener rebind after disconnect");
+                    } catch (Throwable t) {
+                        Log.w(TAG, "requestRebind failed: " + t);
+                    }
+                }
+            }
+        }, 3000L);
         super.onListenerDisconnected();
     }
 

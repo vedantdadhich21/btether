@@ -22,6 +22,7 @@ import android.text.TextUtils;
 import android.util.Log;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.inputmethod.InputMethodManager;
 import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.EditText;
@@ -60,6 +61,7 @@ public class SetupActivity extends Activity {
     private TextView resultView;
     private EditText pinEdit;
     private CheckBox bootCheck;
+    private TextView keyboardView;
 
     private ClipboardManager clipboardManager;
     private String deviceId = "";
@@ -254,6 +256,24 @@ public class SetupActivity extends Activity {
             @Override
             public void onClick(View v) {
                 requestIgnoreBatteryOptimization();
+            }
+        });
+
+        section(root, "Keyboard (automatic clipboard sync)", 12);
+        keyboardView = mono("", 12);
+        keyboardView.setBackgroundColor(0xFFFFFFFF);
+        keyboardView.setPadding(sp, sp, sp, sp);
+        addWithBottom(root, keyboardView, 8);
+        button(root, "Open keyboard settings", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                openKeyboardSettings();
+            }
+        });
+        button(root, "Choose keyboard", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                chooseKeyboard();
             }
         });
 
@@ -479,6 +499,22 @@ public class SetupActivity extends Activity {
         } catch (Throwable ignored) {
         }
         sb.append("Battery optimization: ").append(ignoring ? "ignored (ok)" : "active (may kill background)").append('\n');
+        boolean imeEnabled = isOurImeEnabled();
+        boolean imeSelected = isOurImeSelected();
+        sb.append("btether keyboard: ");
+        sb.append(imeSelected ? "SELECTED (auto clipboard on)"
+                : imeEnabled ? "enabled — tap Choose keyboard to select" : "not enabled");
+        sb.append('\n');
+        if (keyboardView != null) {
+            keyboardView.setText(imeSelected
+                    ? "Automatic clipboard sync is ON: copies in any app go straight to the Mac."
+                            + "\nSwitching to another keyboard turns background sync off"
+                            + " (focused / one-tap paths still work)."
+                    : "To sync copies automatically in the background:\n"
+                            + "1. Tap Open keyboard settings and enable btether.\n"
+                            + "2. Tap Choose keyboard and select btether.\n"
+                            + "Android only allows background clipboard reads for the selected keyboard.");
+        }
         sb.append("Find-phone ring: ").append(AppState.ringing ? "RINGING" : "idle");
         if (!AppState.lastBattery.isEmpty()) sb.append(" · ").append(AppState.lastBattery);
         if (!AppState.lastError.isEmpty()) sb.append("\nLast error: ").append(AppState.lastError);
@@ -549,6 +585,48 @@ public class SetupActivity extends Activity {
             return;
         }
         requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQ_POST_NOTIFICATIONS);
+    }
+
+    private boolean isOurImeEnabled() {
+        try {
+            String list = Settings.Secure.getString(getContentResolver(),
+                    Settings.Secure.ENABLED_INPUT_METHODS);
+            return list != null && list.contains(getPackageName() + "/");
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    private boolean isOurImeSelected() {
+        try {
+            String def = Settings.Secure.getString(getContentResolver(),
+                    Settings.Secure.DEFAULT_INPUT_METHOD);
+            return def != null && def.startsWith(getPackageName() + "/");
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    private void openKeyboardSettings() {
+        try {
+            startActivity(new Intent(Settings.ACTION_INPUT_METHOD_SETTINGS));
+        } catch (Throwable t) {
+            resultView.setText("Cannot open keyboard settings: " + t);
+        }
+    }
+
+    private void chooseKeyboard() {
+        try {
+            InputMethodManager imm =
+                    (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+            if (imm != null) {
+                imm.showInputMethodPicker();
+            } else {
+                resultView.setText("Input method manager unavailable");
+            }
+        } catch (Throwable t) {
+            resultView.setText("Cannot show keyboard picker: " + t);
+        }
     }
 
     private void requestIgnoreBatteryOptimization() {

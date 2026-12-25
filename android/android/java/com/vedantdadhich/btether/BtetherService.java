@@ -82,6 +82,29 @@ public class BtetherService extends Service implements Transport.Listener, Blood
     private static volatile String sLastRemoteClip;
     private static volatile long sLastRemoteClipAt;
 
+    // Service-level clipboard listener. Android only dispatches clip-changed callbacks to apps
+    // that are focused or are the selected default IME, so in the background this fires when
+    // the user has picked the btether keyboard — giving automatic phone->Mac sync with no taps.
+    private ClipboardManager clipboardManager;
+    private final ClipboardManager.OnPrimaryClipChangedListener clipListener =
+            new ClipboardManager.OnPrimaryClipChangedListener() {
+                @Override
+                public void onPrimaryClipChanged() {
+                    String text = ClipboardReadActivity.readClipText(BtetherService.this);
+                    if (text == null || text.isEmpty()) return;
+                    if (shouldIgnoreLocalClip(text)) return;
+                    if (text.length() > 262144) text = text.substring(0, 262144);
+                    try {
+                        JSONObject ev = new JSONObject();
+                        ev.put("type", "clipboard");
+                        ev.put("text", text);
+                        submitEvent(ev.toString());
+                    } catch (JSONException e) {
+                        Log.w(TAG, "clipboard event: " + e);
+                    }
+                }
+            };
+
     // ------------------------------------------------------------------ lifecycle
 
     @Override
@@ -100,6 +123,7 @@ public class BtetherService extends Service implements Transport.Listener, Blood
 
         createChannel();
         registerBatteryReceiver();
+        registerClipboardListener();
 
         transport = new Transport(this, this);
         transport.start();
@@ -142,6 +166,7 @@ public class BtetherService extends Service implements Transport.Listener, Blood
             if (batteryReceiver != null) unregisterReceiver(batteryReceiver);
         } catch (Throwable ignored) {
         }
+        unregisterClipboardListener();
 
         final ExecutorService ex = coreExecutor;
         coreExecutor = null;
@@ -374,6 +399,29 @@ public class BtetherService extends Service implements Transport.Listener, Blood
         String last = sLastRemoteClip;
         return text != null && last != null && text.equals(last)
                 && (SystemClock.elapsedRealtime() - sLastRemoteClipAt) < 5000L;
+    }
+
+    // ------------------------------------------------------------------ clipboard listener (service)
+
+    private void registerClipboardListener() {
+        try {
+            clipboardManager = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+            if (clipboardManager != null) {
+                clipboardManager.addPrimaryClipChangedListener(clipListener);
+                Log.i(TAG, "clipboard listener registered");
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "clipboard listener registration failed: " + t);
+        }
+    }
+
+    private void unregisterClipboardListener() {
+        try {
+            if (clipboardManager != null) {
+                clipboardManager.removePrimaryClipChangedListener(clipListener);
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     // ------------------------------------------------------------------ battery

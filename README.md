@@ -7,7 +7,7 @@ Includes its own Android companion app in [`android/`](android/README.md) (Blood
 ## Features
 
 - **Connection:** UDP discovery on 1716, outbound dial fallback, TLS with pinned peer certificate and post-TLS device-ID check.
-- **Clipboard:** Mac → phone automatic. Phone → Mac automatic while the btether Android app is focused, or one tap on **Send clipboard** in its notification (Android 10+ blocks background reads by ordinary apps). The legacy KDE Connect READ_LOGS workaround remains below.
+- **Clipboard:** Mac → phone automatic. Phone → Mac automatic while the btether Android app is focused, one tap on **Send clipboard** in its notification, or fully automatic in the background with the optional btether keyboard selected (keeping Gboard keeps the focused/one-tap paths; Android blocks background reads by ordinary apps). The legacy KDE Connect READ_LOGS workaround remains below.
 - **Notifications:** native macOS banners; inline reply/dismiss; OTP detection copies codes straight to the Mac clipboard. The bundled Android app mirrors notifications, inline replies and dismissals; Android 15+ hides OTP/2FA text from non-trusted listeners.
 - **SMS:** threads, contacts, history, composer, attachments.
 - **Files:** send/receive over pinned TLS payload side channel (1739–1764), async sends, downloads to `~/Downloads`.
@@ -46,7 +46,7 @@ Install [`android/btether-debug.apk`](android/btether-debug.apk) (arm64-v8a, And
 2. Tap **Copy Mac config** and merge its `peer_id`, `peer_fp`, `peer_ip` lines into `~/.config/btether/config` on the Mac (literal `key=value`, no quotes). Restart `btether.app`.
 3. Same Wi-Fi as the Mac; disable/uninstall KDE Connect Android so it does not hold port 1716.
 
-The bundled app covers notifications (mirror/reply/dismiss), clipboard both ways, play/pause/next/previous media control, battery, find-phone, ping and UDP discovery. The phone pins the first Mac certificate it completes TLS with; clear the pin in the app to pair a different Mac. Details, limitations and verification are in [`android/README.md`](android/README.md).
+The bundled app covers notifications (mirror/reply/dismiss), clipboard both ways, play/pause/next/previous media control, battery, find-phone, ping and UDP discovery. The Mac daemon only sends requests the connected phone advertises support for, so with btether-android the SMS/file/SFTP/lock/mute commands answer “phone app does not support …” instead of silently doing nothing (they still work with legacy KDE Connect peers). The phone pins the first Mac certificate it completes TLS with; clear the pin in the app to pair a different Mac. Details, limitations and verification are in [`android/README.md`](android/README.md).
 
 ## Legacy KDE Connect Android
 

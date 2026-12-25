@@ -16,7 +16,8 @@ so the Mac app works with this app instead of KDE Connect Android.
 | Notifications | phone → Mac | Posted/removed notifications mirrored live and on connect; group summaries and btether's own foreground notification skipped. Android 15+ hides OTP/2FA content from non-trusted listeners (system privacy rule). |
 | Notification reply / dismiss | Mac → phone | Inline reply uses `RemoteInput` on the notification's reply action; dismiss uses `NotificationListenerService.cancelNotification(key)`. |
 | Clipboard | Mac → phone | Automatic; written with `ClipboardManager.setPrimaryClip` and marked as remote. |
-| Clipboard | phone → Mac | Automatic while the btether app has window focus (e.g. switch back to it), or one tap on **Send clipboard** in the ongoing notification / Setup screen. Android 10+ blocks background clipboard reads for ordinary apps, FGSs and accessibility services; fully automatic background sync would require shipping a default IME (not included). |
+| Clipboard | phone → Mac | Automatic while the btether app has window focus (e.g. switch back to it), one tap on **Send clipboard** in the ongoing notification / Setup screen, or fully automatic in the background when the optional btether keyboard is selected as the default IME. Android 10+ allows background clipboard reads only for the focused app or the selected keyboard (not for ordinary apps, FGSs or accessibility services); keeping Gboard selected keeps the focused/one-tap paths. |
+| Keyboard (IME) | phone | Optional minimal QWERTY keyboard (`BtetherIme`, enable/select in the Setup screen's Keyboard section). Selecting it turns on background clipboard auto-sync; switch back to Gboard any time. |
 | Media | both ways | Phone playback state and metadata → Mac (single active player named `btether`: title, artist, album, playing, position, length, capabilities). Mac → phone `Play`, `Pause`, `PlayPause`, `Next`, `Previous`, `Stop`. Album art is not sent in v0. |
 | Battery | phone → Mac | Snapshot on every connect and updates on change (charge, charging). |
 | Find phone | Mac → phone | Plays the alarm/ringtone on the alarm stream, looping, 60 s timeout; stop from the notification's **Stop ring** action. |
@@ -41,12 +42,17 @@ Or build it first (below). Then on the phone:
 3. **Ignore battery optimization** → allow (keeps the foreground service alive in Doze). On
    Nothing OS also allow unrestricted background activity if asked.
 4. Tap **Start btether service**. The ongoing notification has **Send clipboard**, **Stop ring**,
-   **Stop**.
-5. Tap **Copy Mac config**, or read the three lines shown. They are literal `key=value` lines:
+   **Stop**. Tick **Start on boot** so the service also returns after a reboot. After this
+   one-time setup the app keeps working from the background — removing it from Recents does
+   not stop the foreground service, and it restarts itself after reboot/unlock.
+5. Optional, for fully automatic background clipboard sync: in the Setup screen's Keyboard
+   section tap **Open keyboard settings**, enable **btether**, then **Choose keyboard** and
+   select btether. Keeping Gboard selected keeps the focused/one-tap clipboard paths instead.
+6. Tap **Copy Mac config**, or read the three lines shown. They are literal `key=value` lines:
    `peer_id=<phone deviceId>`, `peer_fp=<phone cert SHA-256>`, `peer_ip=<phone Wi-Fi IPv4>`
    (plus keep your existing `device_id`/`device_name`). Copy them into `~/.config/btether/config`
    on the Mac and restart `btether.app`.
-6. Same Wi-Fi LAN. The phone listens on TCP 1716; the Mac dials it (or discovers it via UDP 1716).
+7. Same Wi-Fi LAN. The phone listens on TCP 1716; the Mac dials it (or discovers it via UDP 1716).
    Disable/uninstall KDE Connect Android on this phone: only one app can own port 1716.
 
 If the Mac cannot reach the phone, it retries its outbound dial. While disconnected, the phone
@@ -124,7 +130,7 @@ BloodCore.java (JNI declarations)
 
 ## Verification
 
-All checks below were run on an AOSP Android 16 (API 36) arm64 emulator, not only on the JVM:
+Emulator checks below were run on an AOSP Android 16 (API 36) arm64 emulator, not only on the JVM:
 
 - `blood test .` in `ws/apps/btether`: **13/13** core tests.
 - `python3 test/emulator_e2e.py`: **42/42** checks against the installed arm64 APK and a mock Mac
@@ -141,9 +147,16 @@ All checks below were run on an AOSP Android 16 (API 36) arm64 emulator, not onl
   Play/Pause/Next/Previous, inline reply, dismiss, clipboard both ways (host pasteboard matched),
   find-phone ring/stop.
 
-Tests use `test/mock_mac.py` (requires Python `cryptography` and `pyopenssl`). Attributes that
-differ by OEM (Doze overnight, battery manager, keyguard focus for clipboard) still need a run on
-the physical phone.
+Tests use `test/mock_mac.py` (requires Python `cryptography` and `pyopenssl`).
+
+Also verified on a physical **CMF by Nothing Phone 1 (Android 16)** against the real Mac daemon:
+live notifications (incl. OTP copy on the Mac), clipboard both ways (focused path; background
+path correctly does not sync while Gboard is the selected keyboard), media Play/Pause/Next/
+Previous, inline reply, dismiss, ping toast and find-phone ring. The foreground service kept
+running (same PID) after the app was removed from Recents and delivered a notification
+afterwards, and after a reboot it autostarted via `BOOT_COMPLETED` (post-unlock) and reconnected
+to the Mac without the app ever being opened. KDE Connect Android was uninstalled from the phone
+and replaced by this app.
 
 ## Blood on Android — findings
 
@@ -177,8 +190,10 @@ android/java/com/vedantdadhich/btether/
   Identity.java                      AndroidKeyStore EC P-256 identity + fingerprints
   BloodCore.java                     JNI declarations + envelope parsing
   ClipboardReadActivity.java         focused clipboard read trampoline
+  BtetherIme.java                    optional btether keyboard (IME) for background clipboard
   BootReceiver.java, AppState.java
 android/res/mipmap-*/                launcher icons
+android/res/xml/method.xml           IME subtype declaration
 test/mock_mac.py                     role-inverted mock Mac (mutual TLS)
 test/emulator_e2e.py                 full on-device/emulator E2E
 test/pin_test.py                     fail-closed pin test

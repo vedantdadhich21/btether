@@ -373,6 +373,15 @@ priv fn state_get(home: str, key: str) -> str needs { std.sys.Fs } {
     ""
 }
 
+priv fn peer_has(home: str, key: str, cap: str) -> bool needs { std.sys.Fs } {
+    let caps: str = state_get(home, key)
+    if caps.is_empty() { return true }
+    for entry in caps.split(",") {
+        if entry.trim() == cap { return true }
+    }
+    false
+}
+
 priv fn clear_presence_state(home: str) needs { btether.Kdc, std.sys.Fs } {
     let path: str = "$home/.cache/btether/state.tsv"
     let cur: str = read_file(path)
@@ -383,7 +392,7 @@ priv fn clear_presence_state(home: str) needs { btether.Kdc, std.sys.Fs } {
         if t >= l.len { continue }
         let k: str = l[0..t]
         let is_media: bool = k.starts_with("media")
-        let is_presence: bool = k == "battery" || k == "signal" || k == "locked" || k == "call" || k == "call_who" || k == "phone_sinks" || k == "peer_incoming_caps" || k == "peer_outgoing_caps"
+        let is_presence: bool = k == "battery" || k == "signal" || k == "locked" || k == "call" || k == "call_who" || k == "phone_sinks"
         if is_media || is_presence { continue }
         out = "$out$l\n"
     }
@@ -514,10 +523,13 @@ priv fn caps_join(v: std.json.Value, key: str) -> str {
         if vget(b, key) is .Some(cv) {
             match cv {
                 .List { items } => {
+                    let count: u64 = 0u64
                     for i in 0..items.len() {
-                        let n: str = vstr(items.get(i)) ?? ""
+                        if count >= 128u64 { break }
+                        let n: str = (vstr(items.get(i)) ?? "").trim().clone()
                         if n.is_empty() { continue }
                         if out.is_empty() { out = tsv_clean(n) } else { out = "$out,${tsv_clean(n)}" }
+                        count += 1u64
                     }
                 },
                 _ => {}
@@ -1394,14 +1406,14 @@ priv fn process_lines(mut rx: std.bytes.Bytes, device_name: str, peer_id: str, p
 
 priv fn send_connect_burst(active: i32, full_id: str, home: str) needs { btether.Kdc, std.sys.Fs, std.sys.Clock } {
     let _ = Kdc.conn_send(active, full_id)
-    let _ = Kdc.conn_send(active, mk_mpris_query())
-    let _ = Kdc.conn_send(active, mk_empty_packet("kdeconnect.sms.request_conversations"))
-    let _ = Kdc.conn_send(active, mk_body_packet("kdeconnect.notification.request", "{\"request\":true}"))
-    let _ = Kdc.conn_send(active, mk_empty_packet("kdeconnect.contacts.request_all_uids_timestamps"))
-    let _ = Kdc.conn_send(active, mk_body_packet("kdeconnect.systemvolume.request", "{\"requestSinks\":true}"))
-    let _ = Kdc.conn_send(active, mk_mac_sink_list())
-    let _ = Kdc.conn_send(active, mk_runcommand_config(home))
-    let _ = Kdc.conn_send(active, mk_body_packet("kdeconnect.mousepad.keyboardstate", "{\"state\":true}"))
+    if peer_has(home, "peer_incoming_caps", "kdeconnect.mpris.request") { let _ = Kdc.conn_send(active, mk_mpris_query()) }
+    if peer_has(home, "peer_incoming_caps", "kdeconnect.sms.request_conversations") { let _ = Kdc.conn_send(active, mk_empty_packet("kdeconnect.sms.request_conversations")) }
+    if peer_has(home, "peer_incoming_caps", "kdeconnect.notification.request") { let _ = Kdc.conn_send(active, mk_body_packet("kdeconnect.notification.request", "{\"request\":true}")) }
+    if peer_has(home, "peer_incoming_caps", "kdeconnect.contacts.request_all_uids_timestamps") { let _ = Kdc.conn_send(active, mk_empty_packet("kdeconnect.contacts.request_all_uids_timestamps")) }
+    if peer_has(home, "peer_incoming_caps", "kdeconnect.systemvolume.request") { let _ = Kdc.conn_send(active, mk_body_packet("kdeconnect.systemvolume.request", "{\"requestSinks\":true}")) }
+    if peer_has(home, "peer_incoming_caps", "kdeconnect.systemvolume") { let _ = Kdc.conn_send(active, mk_mac_sink_list()) }
+    if peer_has(home, "peer_incoming_caps", "kdeconnect.runcommand") { let _ = Kdc.conn_send(active, mk_runcommand_config(home)) }
+    if peer_has(home, "peer_incoming_caps", "kdeconnect.mousepad.keyboardstate") { let _ = Kdc.conn_send(active, mk_body_packet("kdeconnect.mousepad.keyboardstate", "{\"state\":true}")) }
 }
 
 priv fn run_daemon(peer_id_cfg: str, peer_fp_cfg: str, peer_ip_cfg: str, device_name_cfg: str, device_id_cfg: str) -> u8 needs { btether.Kdc, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
@@ -1533,6 +1545,10 @@ priv fn run_daemon(peer_id_cfg: str, peer_fp_cfg: str, peer_ip_cfg: str, device_
                     if peer_id.is_empty() || pid == peer_id {
                         if peer_id.is_empty() { peer_id = pid.clone() }
                         ok = true
+                        let inc_caps2: str = caps_join(pv, "incomingCapabilities")
+                        if !inc_caps2.is_empty() { state_set_changed(home, "peer_incoming_caps", inc_caps2) }
+                        let out_caps2: str = caps_join(pv, "outgoingCapabilities")
+                        if !out_caps2.is_empty() { state_set_changed(home, "peer_outgoing_caps", out_caps2) }
                     } else {
                         log_line("rejecting unexpected peer $pid")
                     }
@@ -1575,6 +1591,10 @@ priv fn run_daemon(peer_id_cfg: str, peer_fp_cfg: str, peer_ip_cfg: str, device_
                                 let new_ip: bool = !peer_ip.is_empty() && peer_ip != from_ip
                                 peer_ip = from_ip.clone()
                                 let _ = new_ip
+                                let inc_caps3: str = caps_join(v, "incomingCapabilities")
+                                if !inc_caps3.is_empty() { state_set_changed(home, "peer_incoming_caps", inc_caps3) }
+                                let out_caps3: str = caps_join(v, "outgoingCapabilities")
+                                if !out_caps3.is_empty() { state_set_changed(home, "peer_outgoing_caps", out_caps3) }
                                 if active < 0i32 {
                                     let _ = Kdc.udp_send(udp_fd, from_ip, 1716, short_id)
                                 }
@@ -1622,7 +1642,9 @@ priv fn run_daemon(peer_id_cfg: str, peer_fp_cfg: str, peer_ip_cfg: str, device_
                         "ringing phone\n"
                     }
                 } else if cmd == "sendfile" {
-                    if active < 0i32 { "no device connected\n" } else {
+                    if active < 0i32 { "no device connected\n" } else if !peer_has(home, "peer_incoming_caps", "kdeconnect.share.request") {
+                        "phone app does not support file sharing\n"
+                    } else {
                         let sz: i64 = Kdc.file_size(arg)
                         if sz < 0i64 { "file not found or unreadable\n" } else {
                             let port: i32 = Kdc.payload_listen()
@@ -1643,7 +1665,9 @@ priv fn run_daemon(peer_id_cfg: str, peer_fp_cfg: str, peer_ip_cfg: str, device_
                         }
                     }
                 } else if cmd == "sms" {
-                    if active < 0i32 { "no device connected\n" } else {
+                    if active < 0i32 { "no device connected\n" } else if !peer_has(home, "peer_incoming_caps", "kdeconnect.sms.request") {
+                        "phone app does not support sms\n"
+                    } else {
                         let t: u64 = try { arg.find("\t")? } catch { NotFound { .. } => arg.len }
                         if t >= arg.len { "usage: sms <number> <text>\n" } else {
                             let number: str = arg[0..t].trim()
@@ -1788,25 +1812,26 @@ priv fn run_daemon(peer_id_cfg: str, peer_fp_cfg: str, peer_ip_cfg: str, device_
                     let v: str = state_get(home, "phone_sinks")
                     if v.is_empty() { "" } else { "$v\n" }
                 } else if cmd == "lock" {
-                    if active < 0i32 { "no device connected\n" } else {
-                        let caps: str = state_get(home, "peer_incoming_caps")
-                        if !csv_has(caps, "kdeconnect.lock.request") {
-                            log_line("lock not supported by phone (capability absent)")
-                            "this phone does not support remote lock\n"
-                        } else {
-                            let _ = Kdc.conn_send(active, mk_body_packet("kdeconnect.lock.request", "{\"setLocked\":true}"))
-                            log_line("lock requested")
-                            "lock request sent\n"
-                        }
+                    if active < 0i32 { "no device connected\n" } else if !peer_has(home, "peer_incoming_caps", "kdeconnect.lock.request") {
+                        log_line("lock not supported by phone (capability absent)")
+                        "phone app does not support lock\n"
+                    } else {
+                        let _ = Kdc.conn_send(active, mk_body_packet("kdeconnect.lock.request", "{\"setLocked\":true}"))
+                        log_line("lock requested")
+                        "lock request sent\n"
                     }
                 } else if cmd == "mute" {
-                    if active < 0i32 { "no device connected\n" } else {
+                    if active < 0i32 { "no device connected\n" } else if !peer_has(home, "peer_incoming_caps", "kdeconnect.telephony.request_mute") {
+                        "phone app does not support mute\n"
+                    } else {
                         let _ = Kdc.conn_send(active, mk_empty_packet("kdeconnect.telephony.request_mute"))
                         log_line("mute ringer requested")
                         "muted phone ringer\n"
                     }
                 } else if cmd == "sftpinvite" {
-                    if active < 0i32 { "no device connected\n" } else {
+                    if active < 0i32 { "no device connected\n" } else if !peer_has(home, "peer_incoming_caps", "kdeconnect.sftp.request") {
+                        "phone app does not support sftp\n"
+                    } else {
                         let _ = Kdc.conn_send(active, mk_body_packet("kdeconnect.sftp.request", "{\"startBrowsing\":true}"))
                         "requested sftp access\n"
                     }
