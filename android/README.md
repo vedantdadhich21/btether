@@ -81,6 +81,11 @@ editing `peer_ip` again.
   back to `~/.config/btether/config`. To pair a different phone, run `btether pair` on the Mac
   (or Settings → **Pair New Phone**): pairing state is cleared, and the first btether device to
   connect afterwards is adopted and persisted automatically.
+- Reachability across networks: install **Tailscale** on the Mac (standalone app) and the phone
+  (Play Store), sign both into the same tailnet, then set `peer_alt=<phone magic-DNS name or its
+  100.x tailnet IP>` in the Mac config. The daemon dials the LAN address first and falls back to
+  `peer_alt` whenever the LAN address is unreachable (phone on cellular, Mac elsewhere); UDP
+  discovery never overwrites `peer_alt`. Exempt Tailscale from battery optimization on the phone.
 
 ## Build
 

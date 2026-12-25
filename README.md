@@ -63,6 +63,7 @@ Works over USB debugging or wireless adb via `scripts/enable-android-clipboard-s
 ## Config and data
 
 - Config: `~/.config/btether/config`
+- Remote fallback: optional `peer_alt=` in the config — a hostname (e.g. Tailscale magic-DNS) or tailnet IP dialed when the LAN address is unreachable, so the phone stays reachable across networks with no fixed IP assumed.
 - Commands: `~/.config/btether/commands` (`id|name|command`)
 - Caches/state: `~/.cache/btether/`
 - Downloads: `~/Downloads`

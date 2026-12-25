@@ -390,6 +390,19 @@ int bt_accept(int listener_fd) {
     return id;
 }
 
+static int bt_resolve_ipv4(const char *host, struct sockaddr_in *out) {
+    if (inet_pton(AF_INET, host, &out->sin_addr) == 1) return 0;
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    struct addrinfo *res = NULL;
+    if (getaddrinfo(host, NULL, &hints, &res) != 0 || !res) return -1;
+    *out = *(struct sockaddr_in *)res->ai_addr;
+    freeaddrinfo(res);
+    return 0;
+}
+
 int bt_connect(const char *ip, size_t ip_len, int port, const char *identity_line, size_t len) {
     int id = bt_slot();
     if (id < 0) return -2;
@@ -404,7 +417,7 @@ int bt_connect(const char *ip, size_t ip_len, int port, const char *identity_lin
     if (ip_len >= sizeof(ipbuf)) { close(fd); return -1; }
     memcpy(ipbuf, ip, ip_len);
     ipbuf[ip_len] = 0;
-    if (inet_pton(AF_INET, ipbuf, &addr.sin_addr) != 1) {
+    if (bt_resolve_ipv4(ipbuf, &addr) != 0) {
         close(fd);
         return -1;
     }
@@ -1017,7 +1030,7 @@ long long bt_payload_fetch(const char *host, size_t hlen, int port, long long si
     memset(&a, 0, sizeof(a));
     a.sin_family = AF_INET;
     a.sin_port = htons((uint16_t)port);
-    if (inet_pton(AF_INET, hbuf, &a.sin_addr) != 1) { close(fd); return -3; }
+    if (bt_resolve_ipv4(hbuf, &a) != 0) { close(fd); return -3; }
     int fl0 = fcntl(fd, F_GETFL, 0);
     fcntl(fd, F_SETFL, fl0 | O_NONBLOCK);
     int cr = connect(fd, (struct sockaddr *)&a, sizeof(a));
