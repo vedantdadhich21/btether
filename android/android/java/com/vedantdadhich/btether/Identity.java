@@ -27,6 +27,7 @@ public final class Identity {
     public static final String KEY_DEVICE_ID = "device_id";
     public static final String KEY_MAC_FP = "mac_fp";
     public static final String KEY_LAST_MAC_FP = "last_mac_fp";
+    public static final String KEY_MAC_IP = "mac_ip";
     public static final String KEY_START_ON_BOOT = "start_on_boot";
 
     private static final String KEYSTORE = "AndroidKeyStore";

@@ -60,7 +60,8 @@ Or build it first (below). Then on the phone:
 If the Mac cannot reach the phone, it retries its outbound dial. While disconnected, the phone
 also broadcasts its `kdeconnect.identity` over UDP 1716 every 4 s; the Mac daemon learns the
 phone's current IP from the UDP source address and dials it, so DHCP changes do not require
-editing `peer_ip` again.
+editing `peer_ip` again. Discovery also unicasts to the Mac’s last-known IP (stored on every
+successful connection), so it works even when the AP doesn’t relay broadcast between bands.
 
 ### Trust and pinning
 

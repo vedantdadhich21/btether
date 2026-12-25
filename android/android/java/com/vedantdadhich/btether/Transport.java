@@ -512,7 +512,7 @@ public final class Transport {
             if (!isConnected()) {
                 try {
                     byte[] payload = buildIdentityJson().getBytes(StandardCharsets.UTF_8);
-                    for (InetAddress target : broadcastTargets()) {
+                    for (InetAddress target : discoveryTargets()) {
                         try {
                             ds.send(new DatagramPacket(payload, payload.length, target, PORT));
                         } catch (Throwable t) {
@@ -534,6 +534,24 @@ public final class Transport {
         synchronized (lock) {
             if (discoverySocket == ds) discoverySocket = null;
         }
+    }
+
+    /**
+     * Discovery destinations: subnet/limited broadcasts plus a unicast to the Mac's
+     * last-known IP (stored on every successful connection). Unicast matters because some
+     * APs relay unicast between bands/clients but drop broadcast relay (e.g. phone on 5 GHz,
+     * Mac on 2.4 GHz) — discovery must not depend on broadcast relay alone.
+     */
+    private List<InetAddress> discoveryTargets() {
+        Set<InetAddress> out = new LinkedHashSet<>(broadcastTargets());
+        try {
+            String macIp = Identity.prefs(app).getString(Identity.KEY_MAC_IP, "");
+            if (macIp != null && !macIp.trim().isEmpty() && !macIp.startsWith("127.")) {
+                out.add(InetAddress.getByName(macIp.trim()));
+            }
+        } catch (Throwable ignored) {
+        }
+        return new ArrayList<>(out);
     }
 
     private static List<InetAddress> broadcastTargets() {
@@ -619,6 +637,9 @@ public final class Transport {
             }
             if (old != null) old.close();
             Log.i(TAG, "TLS handshake complete with " + peerAddr + " mac_fp=" + peerFp);
+            if (peerAddr != null && !peerAddr.startsWith("127.") && !peerAddr.startsWith("::1")) {
+                Identity.prefs(app).edit().putString(Identity.KEY_MAC_IP, peerAddr).apply();
+            }
 
             // 3. Phone identity over TLS.
             if (!conn.sendLine(buildIdentityJson())) throw new IOException("failed to send phone identity");
