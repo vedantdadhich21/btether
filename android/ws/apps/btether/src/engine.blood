@@ -430,6 +430,15 @@ priv fn dispatch_packet(mut st: State, packet: std.json.Value, mut resp: Respons
     let .Some(kind) = top_text(packet, "type") else { return }
     if kind == "kdeconnect.identity" {
         return
+    } else if kind == "kdeconnect.pair" {
+        // KDE Connect / Tether pairing request. Auto-accept: this packet can only
+        // arrive over the certificate-pinned TLS connection (TOFU trust already
+        // established in Transport), same trust level as our own Mac pairing.
+        // KDE peers refuse all plugin traffic until this exchange completes.
+        if body_bool(packet, "pair") ?? false {
+            let pid = take_id(mut st)
+            resp.sends.push(build_packet(pid, "kdeconnect.pair", "{\"pair\":true}"))
+        }
     } else if kind == "kdeconnect.ping" {
         let raw_msg = body_text(packet, "message") ?? "Ping"
         let msg: str = if raw_msg.len() == 0u64 { "Ping" } else { raw_msg }

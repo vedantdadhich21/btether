@@ -72,6 +72,7 @@ public final class Transport {
     private static final String DEVICE_NAME = BtetherService.DEVICE_NAME;
 
     private static final String[] INCOMING_CAPABILITIES = {
+            "kdeconnect.pair",
             "kdeconnect.ping",
             "kdeconnect.clipboard",
             "kdeconnect.notification.request",
@@ -81,6 +82,7 @@ public final class Transport {
             "kdeconnect.share.request"
     };
     private static final String[] OUTGOING_CAPABILITIES = {
+            "kdeconnect.pair",
             "kdeconnect.ping",
             "kdeconnect.clipboard",
             "kdeconnect.notification",
@@ -542,11 +544,20 @@ public final class Transport {
      * APs relay unicast between bands/clients but drop broadcast relay (e.g. phone on 5 GHz,
      * Mac on 2.4 GHz) — discovery must not depend on broadcast relay alone.
      */
+    /** RFC1918 only: a tailnet/CGNAT 100.x peer address must never overwrite the LAN
+     *  discovery unicast target (it is unroutable via Wi-Fi and breaks discovery). */
+    private static boolean isPrivateLanIp(String ip) {
+        return ip.startsWith("192.168.") || ip.startsWith("10.")
+                || ip.startsWith("172.16.") || ip.startsWith("172.17.") || ip.startsWith("172.18.")
+                || ip.startsWith("172.19.") || ip.startsWith("172.2") || ip.startsWith("172.30.")
+                || ip.startsWith("172.31.");
+    }
+
     private List<InetAddress> discoveryTargets() {
         Set<InetAddress> out = new LinkedHashSet<>(broadcastTargets());
         try {
             String macIp = Identity.prefs(app).getString(Identity.KEY_MAC_IP, "");
-            if (macIp != null && !macIp.trim().isEmpty() && !macIp.startsWith("127.")) {
+            if (macIp != null && !macIp.trim().isEmpty() && isPrivateLanIp(macIp.trim())) {
                 out.add(InetAddress.getByName(macIp.trim()));
             }
         } catch (Throwable ignored) {
@@ -637,12 +648,18 @@ public final class Transport {
             }
             if (old != null) old.close();
             Log.i(TAG, "TLS handshake complete with " + peerAddr + " mac_fp=" + peerFp);
-            if (peerAddr != null && !peerAddr.startsWith("127.") && !peerAddr.startsWith("::1")) {
+            if (peerAddr != null && isPrivateLanIp(peerAddr)) {
                 Identity.prefs(app).edit().putString(Identity.KEY_MAC_IP, peerAddr).apply();
             }
 
             // 3. Phone identity over TLS.
             if (!conn.sendLine(buildIdentityJson())) throw new IOException("failed to send phone identity");
+            // 3b. Proactive KDE pairing request. btether's own Mac ignores pair
+            // packets, but KDE Connect / Tether only enables plugins (clipboard,
+            // notifications, ...) after a kdeconnect.pair exchange completes.
+            // First contact shows a pairing prompt in the KDE app's UI; already
+            // paired deviceIds are accepted automatically by the peer.
+            if (!conn.sendLine(buildPairJson())) throw new IOException("failed to send pair request");
             listener.onConnected(peerAddr, peerFp);
 
             // 4. Reader loop.
@@ -702,6 +719,24 @@ public final class Transport {
         JSONObject packet = new JSONObject();
         packet.put("id", deviceId);
         packet.put("type", "kdeconnect.identity");
+        packet.put("body", body);
+        return packet.toString();
+    }
+
+    private String buildPairJson() throws Exception {
+        String deviceId = Identity.getDeviceId(app);
+        JSONObject body = new JSONObject();
+        body.put("pair", true);
+        body.put("deviceId", deviceId);
+        body.put("deviceName", DEVICE_NAME);
+        body.put("deviceType", "phone");
+        body.put("protocolVersion", 8);
+        body.put("incomingCapabilities", new JSONArray(Arrays.asList(INCOMING_CAPABILITIES)));
+        body.put("outgoingCapabilities", new JSONArray(Arrays.asList(OUTGOING_CAPABILITIES)));
+
+        JSONObject packet = new JSONObject();
+        packet.put("id", deviceId);
+        packet.put("type", "kdeconnect.pair");
         packet.put("body", body);
         return packet.toString();
     }
