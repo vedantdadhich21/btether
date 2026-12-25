@@ -8,7 +8,7 @@ Includes its own Android companion app in [`android/`](android/README.md) (Blood
 
 - **Connection:** UDP discovery on 1716, outbound dial fallback, TLS with pinned peer certificate and post-TLS device-ID check.
 - **Clipboard:** Mac → phone automatic. Phone → Mac automatic while the btether Android app is focused, one tap on **Send clipboard** in its notification, or fully automatic in the background with the optional btether keyboard selected (keeping Gboard keeps the focused/one-tap paths; Android blocks background reads by ordinary apps). The legacy KDE Connect READ_LOGS workaround remains below.
-- **Notifications:** native macOS banners; inline reply/dismiss; OTP detection copies codes straight to the Mac clipboard. The bundled Android app mirrors notifications, inline replies and dismissals; Android 15+ hides OTP/2FA text from non-trusted listeners.
+- **Notifications:** native macOS banners; inline reply/dismiss; OTP detection copies codes straight to the Mac clipboard. Clicking a notification in the main window expands it to reveal Copy Code (for OTPs), Reply, Dismiss and Copy Text, and clicking a banner opens the Notifications pane with the newest code expanded. The bundled Android app mirrors notifications, inline replies and dismissals; Android 15+ hides OTP/2FA text from non-trusted listeners.
 - **SMS:** threads, contacts, history, composer, attachments.
 - **Files:** send/receive over pinned TLS payload side channel (1739–1764), async sends, downloads to `~/Downloads`.
 - **Media:** play/pause/next/prev, volume, seek, album art, progress; phone can also control this Mac as a player/volume sink.

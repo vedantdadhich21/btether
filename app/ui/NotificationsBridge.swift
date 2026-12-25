@@ -87,6 +87,7 @@ final class NotificationsBridge: NSObject, UNUserNotificationCenterDelegate {
     func userNotificationCenter(_ center: UNUserNotificationCenter,
                                 didReceive response: UNNotificationResponse,
                                 withCompletionHandler completionHandler: @escaping () -> Void) {
+        DaemonModel.shared.showMainWindow(section: .notifications)
         completionHandler()
     }
 }

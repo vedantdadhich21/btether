@@ -1679,6 +1679,21 @@ static BTUI *g_bt_ui = nil;
 }
 - (void)openMainWindow:(id)sender { [self launchHelperWithArgs:@[]]; }
 - (void)openSettingsWindow:(id)sender { [self launchHelperWithArgs:@[@"--section", @"settings"]]; }
+
+// Banner click: open the main window at Notifications, where the newest OTP
+// notification auto-expands to reveal its Copy Code dropdown.
+- (void)userNotificationCenter:(UNUserNotificationCenter *)center
+    didReceiveNotificationResponse:(UNNotificationResponse *)response
+             withCompletionHandler:(void (^)(void))completionHandler {
+    [self launchHelperWithArgs:@[@"--section", @"notifications"]];
+    completionHandler();
+}
+
+- (void)userNotificationCenter:(UNUserNotificationCenter *)center
+       willPresentNotification:(UNNotification *)notification
+         withCompletionHandler:(void (^)(UNNotificationPresentationOptions))completionHandler {
+    completionHandler(UNNotificationPresentationOptionBanner | UNNotificationPresentationOptionSound);
+}
 - (void)quitApp:(id)sender {
     [self sendCtl:@"stop"];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ exit(0); });
@@ -1717,6 +1732,9 @@ static BTUI *g_bt_ui = nil;
 - (void)setupStatusItem {
     [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
     [NSApp finishLaunching];
+    if (NSBundle.mainBundle.bundleIdentifier) {
+        [UNUserNotificationCenter currentNotificationCenter].delegate = self;
+    }
     self.statusItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
     NSImage *sym = bt_sym(@"antenna.radiowaves.left.and.right", 15, NSFontWeightRegular, NSColor.labelColor);
     sym.template = YES;

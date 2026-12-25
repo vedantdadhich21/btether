@@ -848,6 +848,10 @@ final class DaemonModel: ObservableObject {
     func showMainWindow(section: AppSection? = nil) {
         if let section {
             selectedSection = section
+            if section == .notifications {
+                // Banner click / explicit open: pop the newest OTP notification open.
+                NotificationCenter.default.post(name: .btetherExpandLatestCode, object: nil)
+            }
         }
         NSApp.activate(ignoringOtherApps: true)
         AppDelegate.shared?.showMainWindow()
