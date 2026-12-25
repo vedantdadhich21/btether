@@ -1,0 +1,25 @@
+Package {
+    name: "btether"
+    version: "0.1.0"
+    src: "src"
+    entry: "btether.main"
+    deps: [
+        Dep { name: "jni", allow_ffi: true },
+    ]
+    ffi: Ffi {
+        symbols: [
+            "@indirect",
+            "Java_com_vedantdadhich_btether_BloodCore_nativeVersion",
+            "Java_com_vedantdadhich_btether_BloodCore_nativeCreate",
+            "Java_com_vedantdadhich_btether_BloodCore_nativeOnPacket",
+            "Java_com_vedantdadhich_btether_BloodCore_nativeOnEvent",
+            "Java_com_vedantdadhich_btether_BloodCore_nativeDestroy",
+            "btether_handle_wrap",
+            "btether_handle_unwrap",
+            "btether_handle_free",
+        ]
+        common: Link {
+            c_sources: ["src/glue.c"]
+        }
+    }
+}

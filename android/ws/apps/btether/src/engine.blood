@@ -1,0 +1,501 @@
+/// KDE Connect v8 protocol engine (narrow subset used by the Btether Android companion).
+///
+/// Pure Blood: JSON parsing via `std.json`, outbound packet/envelope construction via `str`
+/// builders with RFC 8259 string escaping, and per-handle state in plain structs.
+namespace btether;
+
+/// Latest media fields reported by the Android side; compared field-for-field to detect changes.
+pub struct MediaState {
+    pub title: str,
+    pub artist: str,
+    pub album: str,
+    pub playing: bool,
+    pub pos: i64,
+    pub length: i64,
+    pub can_play: bool,
+    pub can_pause: bool,
+    pub can_next: bool,
+    pub can_prev: bool,
+    pub can_seek: bool,
+}
+
+pub fn MediaState.new() -> MediaState {
+    MediaState {
+        title: "",
+        artist: "",
+        album: "",
+        playing: false,
+        pos: 0i64,
+        length: 0i64,
+        can_play: false,
+        can_pause: false,
+        can_next: false,
+        can_prev: false,
+        can_seek: false,
+    }
+}
+
+/// Per-handle engine state.
+pub struct State {
+    pub next_id: u64,
+    pub has_clipboard: bool,
+    pub last_clipboard: str,
+    pub media_valid: bool,
+    pub media: MediaState,
+    pub battery_valid: bool,
+    pub battery_charge: i64,
+    pub battery_charging: bool,
+}
+
+pub fn State.new() -> State {
+    State {
+        next_id: 1u64,
+        has_clipboard: false,
+        last_clipboard: "",
+        media_valid: false,
+        media: MediaState.new(),
+        battery_valid: false,
+        battery_charge: 0i64,
+        battery_charging: false,
+    }
+}
+
+/// Outbound work produced by one incoming packet or Android event.
+pub struct Response {
+    pub sends: Vec<str>,
+    pub actions: Vec<str>,
+}
+
+pub fn Response.new() -> Response {
+    Response {
+        sends: Vec.with_capacity<str>(2u64),
+        actions: Vec.with_capacity<str>(2u64),
+    }
+}
+
+// ============================================================================
+// JSON string escaping and builders
+// ============================================================================
+
+priv fn hex_lower(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 87u8 + n }
+}
+
+/// Appends `s` as a quoted RFC 8259 JSON string: escapes `"`, `\`, and `0x00..0x1f`;
+/// leaves UTF-8 bytes (`>= 0x80`) verbatim.
+pub fn push_json_str(mut out: str, s: str) {
+    out.push_byte('"')
+    let bytes: [u8] = s
+    let start: u64 = 0
+    for i in 0..bytes.len() {
+        let b: u8 = bytes[i]
+        if b == '"' || b == '\\' || b < 0x20u8 {
+            if i > start {
+                out.push(s[start..i])
+            }
+            if b == '"' {
+                out.push("\\\"")
+            } else if b == '\\' {
+                out.push("\\\\")
+            } else if b == '\n' {
+                out.push("\\n")
+            } else if b == '\r' {
+                out.push("\\r")
+            } else if b == '\t' {
+                out.push("\\t")
+            } else if b == 0x08u8 {
+                out.push("\\b")
+            } else if b == 0x0cu8 {
+                out.push("\\f")
+            } else {
+                out.push("\\u00")
+                out.push_byte(hex_lower(b >> 4u8))
+                out.push_byte(hex_lower(b & 0x0fu8))
+            }
+            start = i + 1u64
+        }
+    }
+    if start < bytes.len() {
+        out.push(s[start..bytes.len()])
+    }
+    out.push_byte('"')
+}
+
+pub fn json_quote(s: str) -> str {
+    let out: str = ""
+    push_json_str(mut out, s)
+    out
+}
+
+priv fn push_bool(mut out: str, value: bool) {
+    if value { out.push("true") } else { out.push("false") }
+}
+
+/// Builds one KDE Connect packet line (no trailing newline).
+pub fn build_packet(id: u64, type_name: str, body: str) -> str {
+    let out: str = ""
+    out.push("{\"id\":")
+    out.push_u64(id)
+    out.push(",\"type\":")
+    push_json_str(mut out, type_name)
+    out.push(",\"body\":")
+    out.push(body)
+    out.push_byte('}')
+    out
+}
+
+pub fn encode_response(r: Response) -> str {
+    let out: str = "{\"send\":["
+    for i in 0..r.sends.len() {
+        if i > 0u64 { out.push_byte(',') }
+        push_json_str(mut out, r.sends[i])
+    }
+    out.push("],\"actions\":[")
+    for i in 0..r.actions.len() {
+        if i > 0u64 { out.push_byte(',') }
+        out.push(r.actions[i])
+    }
+    out.push("]}")
+    out
+}
+
+pub fn action_none(kind: str) -> str {
+    let out: str = "{\"type\":"
+    push_json_str(mut out, kind)
+    out.push_byte('}')
+    out
+}
+
+pub fn action_one(kind: str, key: str, value: str) -> str {
+    let out: str = "{\"type\":"
+    push_json_str(mut out, kind)
+    out.push_byte(',')
+    push_json_str(mut out, key)
+    out.push_byte(':')
+    push_json_str(mut out, value)
+    out.push_byte('}')
+    out
+}
+
+pub fn action_two(kind: str, k1: str, v1: str, k2: str, v2: str) -> str {
+    let out: str = "{\"type\":"
+    push_json_str(mut out, kind)
+    out.push_byte(',')
+    push_json_str(mut out, k1)
+    out.push_byte(':')
+    push_json_str(mut out, v1)
+    out.push_byte(',')
+    push_json_str(mut out, k2)
+    out.push_byte(':')
+    push_json_str(mut out, v2)
+    out.push_byte('}')
+    out
+}
+
+priv fn clipboard_body(text: str) -> str {
+    let out: str = "{\"content\":"
+    push_json_str(mut out, text)
+    out.push_byte('}')
+    out
+}
+
+priv fn notification_body(
+    id: str,
+    app: str,
+    title: str,
+    text: str,
+    time: i64,
+    silent: bool,
+    reply_id: str,
+) -> str {
+    let out: str = "{\"id\":"
+    push_json_str(mut out, id)
+    out.push(",\"appName\":")
+    push_json_str(mut out, app)
+    out.push(",\"title\":")
+    push_json_str(mut out, title)
+    out.push(",\"text\":")
+    push_json_str(mut out, text)
+    out.push(",\"time\":")
+    out.push_i64(time)
+    out.push(",\"silent\":")
+    push_bool(mut out, silent)
+    if reply_id.len() > 0u64 {
+        out.push(",\"requestReplyId\":")
+        push_json_str(mut out, reply_id)
+    }
+    out.push_byte('}')
+    out
+}
+
+priv fn notification_cancel_body(id: str) -> str {
+    let out: str = "{\"id\":"
+    push_json_str(mut out, id)
+    out.push(",\"isCancel\":true}")
+    out
+}
+
+priv fn battery_body(charge: i64, charging: bool) -> str {
+    let out: str = "{\"currentCharge\":"
+    out.push_i64(charge)
+    out.push(",\"isCharging\":")
+    push_bool(mut out, charging)
+    out.push_byte('}')
+    out
+}
+
+priv fn media_body(m: MediaState) -> str {
+    let out: str = "{\"player\":\"btether\",\"title\":"
+    push_json_str(mut out, m.title)
+    out.push(",\"artist\":")
+    push_json_str(mut out, m.artist)
+    out.push(",\"album\":")
+    push_json_str(mut out, m.album)
+    out.push(",\"isPlaying\":")
+    push_bool(mut out, m.playing)
+    out.push(",\"pos\":")
+    out.push_i64(m.pos)
+    out.push(",\"length\":")
+    out.push_i64(m.length)
+    out.push(",\"volume\":0,\"canPlay\":")
+    push_bool(mut out, m.can_play)
+    out.push(",\"canPause\":")
+    push_bool(mut out, m.can_pause)
+    out.push(",\"canGoNext\":")
+    push_bool(mut out, m.can_next)
+    out.push(",\"canGoPrevious\":")
+    push_bool(mut out, m.can_prev)
+    out.push(",\"canSeek\":")
+    push_bool(mut out, m.can_seek)
+    out.push(",\"albumArtUrl\":\"\"}")
+    out
+}
+
+priv fn media_equal(a: MediaState, b: MediaState) -> bool {
+    a.title == b.title
+        && a.artist == b.artist
+        && a.album == b.album
+        && a.playing == b.playing
+        && a.pos == b.pos
+        && a.length == b.length
+        && a.can_play == b.can_play
+        && a.can_pause == b.can_pause
+        && a.can_next == b.can_next
+        && a.can_prev == b.can_prev
+        && a.can_seek == b.can_seek
+}
+
+// ============================================================================
+// JSON field accessors (borrow views; strings are cloned only when extracted)
+// ============================================================================
+
+priv fn value_text(f: std.json.Value) -> Option<str> {
+    match f.as_str() {
+        .Some(s) => .Some(s),
+        .None => match f {
+            .Number { value } => .Some(value.text.clone()),
+            _ => .None,
+        },
+    }
+}
+
+priv fn top_text(v: std.json.Value, key: str) -> Option<str> {
+    let .Some(f) = v.get_view(key) else { return .None }
+    value_text(f)
+}
+
+priv fn top_bool(v: std.json.Value, key: str) -> Option<bool> {
+    let .Some(f) = v.get_view(key) else { return .None }
+    f.as_bool()
+}
+
+priv fn top_i64(v: std.json.Value, key: str) -> Option<i64> {
+    let .Some(f) = v.get_view(key) else { return .None }
+    f.as_i64()
+}
+
+priv fn body_text(packet: std.json.Value, key: str) -> Option<str> {
+    let .Some(body) = packet.get_view("body") else { return .None }
+    let .Some(f) = body.get_view(key) else { return .None }
+    value_text(f)
+}
+
+priv fn body_bool(packet: std.json.Value, key: str) -> Option<bool> {
+    let .Some(body) = packet.get_view("body") else { return .None }
+    let .Some(f) = body.get_view(key) else { return .None }
+    f.as_bool()
+}
+
+pub fn take_id(mut st: State) -> u64 {
+    let id = st.next_id
+    st.next_id = id + 1u64
+    id
+}
+
+priv fn is_media_action(action: str) -> bool {
+    action == "Play"
+        || action == "Pause"
+        || action == "PlayPause"
+        || action == "Next"
+        || action == "Previous"
+        || action == "Stop"
+}
+
+// ============================================================================
+// Envelopes
+// ============================================================================
+
+/// Handles one incoming KDE Connect packet line and returns the response envelope JSON.
+pub fn on_packet_bytes(mut st: State, line: [u8]) -> str {
+    let resp = Response.new()
+    let text: str = try { std.bytes.to_str(line)? } catch { _ => { return encode_response(resp) } }
+    let packet: std.json.Value = try { std.json.decode<std.json.Value>(text)? } catch { _ => { return encode_response(resp) } }
+    dispatch_packet(mut st, packet, mut resp)
+    encode_response(resp)
+}
+
+/// Handles one Android event JSON object and returns the response envelope JSON.
+pub fn on_event_bytes(mut st: State, line: [u8]) -> str {
+    let resp = Response.new()
+    let text: str = try { std.bytes.to_str(line)? } catch { _ => { return encode_response(resp) } }
+    let event: std.json.Value = try { std.json.decode<std.json.Value>(text)? } catch { _ => { return encode_response(resp) } }
+    dispatch_event(mut st, event, mut resp)
+    encode_response(resp)
+}
+
+// ============================================================================
+// Incoming packets (Mac / KDE Connect -> Android)
+// ============================================================================
+
+priv fn dispatch_packet(mut st: State, packet: std.json.Value, mut resp: Response) {
+    let .Some(kind) = top_text(packet, "type") else { return }
+    if kind == "kdeconnect.identity" {
+        return
+    } else if kind == "kdeconnect.ping" {
+        let raw_msg = body_text(packet, "message") ?? "Ping"
+        let msg: str = if raw_msg.len() == 0u64 { "Ping" } else { raw_msg }
+        resp.actions.push(action_one("toast", "text", msg))
+    } else if kind == "kdeconnect.clipboard" || kind == "kdeconnect.clipboard.connect" {
+        let .Some(content) = body_text(packet, "content") else { return }
+        if content.len() == 0u64 { return }
+        if st.has_clipboard && content == st.last_clipboard { return }
+        resp.actions.push(action_one("clipboard_set", "text", content))
+        st.last_clipboard = content
+        st.has_clipboard = true
+    } else if kind == "kdeconnect.notification.request" {
+        match body_text(packet, "cancel") {
+            .Some(cancel) => {
+                resp.actions.push(action_one("notification_dismiss", "id", cancel))
+            }
+            .None => {
+                if body_bool(packet, "request") ?? false {
+                    resp.actions.push(action_none("notification_sync"))
+                }
+            }
+        }
+    } else if kind == "kdeconnect.notification.reply" {
+        let .Some(reply_id) = body_text(packet, "requestReplyId") else { return }
+        let .Some(message) = body_text(packet, "message") else { return }
+        resp.actions.push(action_two("notification_reply", "replyId", reply_id, "message", message))
+    } else if kind == "kdeconnect.mpris.request" {
+        if body_bool(packet, "requestPlayerList") ?? false {
+            let pid = take_id(mut st)
+            resp.sends.push(build_packet(pid, "kdeconnect.mpris", "{\"playerList\":[\"btether\"]}"))
+        }
+        if (body_bool(packet, "requestNowPlaying") ?? false) || (body_bool(packet, "requestVolume") ?? false) {
+            resp.actions.push(action_none("media_state_request"))
+        }
+        match body_text(packet, "action") {
+            .Some(action) => {
+                if is_media_action(action) {
+                    resp.actions.push(action_one("media_action", "action", action))
+                }
+            }
+            .None => {}
+        }
+    } else if kind == "kdeconnect.findmyphone.request" {
+        resp.actions.push(action_none("ring"))
+    } else {
+        return
+    }
+}
+
+// ============================================================================
+// Android events (Android -> Mac / KDE Connect)
+// ============================================================================
+
+priv fn dispatch_event(mut st: State, event: std.json.Value, mut resp: Response) {
+    let .Some(kind) = top_text(event, "type") else { return }
+    if kind == "notification" {
+        let .Some(id) = top_text(event, "id") else { return }
+        if id.len() == 0u64 { return }
+        let app = top_text(event, "app") ?? (top_text(event, "appName") ?? "")
+        let title = top_text(event, "title") ?? ""
+        let text = top_text(event, "text") ?? ""
+        let time = top_i64(event, "time") ?? 0i64
+        let silent = top_bool(event, "silent") ?? false
+        let reply_id = top_text(event, "replyId") ?? (top_text(event, "requestReplyId") ?? "")
+        let body = notification_body(id, app, title, text, time, silent, reply_id)
+        let pid = take_id(mut st)
+        resp.sends.push(build_packet(pid, "kdeconnect.notification", body))
+    } else if kind == "notification_removed" {
+        let .Some(id) = top_text(event, "id") else { return }
+        if id.len() == 0u64 { return }
+        let body = notification_cancel_body(id)
+        let pid = take_id(mut st)
+        resp.sends.push(build_packet(pid, "kdeconnect.notification", body))
+    } else if kind == "notification_sync" || kind == "notification_sync_done" {
+        return
+    } else if kind == "clipboard" {
+        let .Some(text) = top_text(event, "text") else { return }
+        if st.has_clipboard && text == st.last_clipboard { return }
+        let body = clipboard_body(text)
+        let pid = take_id(mut st)
+        resp.sends.push(build_packet(pid, "kdeconnect.clipboard", body))
+        st.last_clipboard = text
+        st.has_clipboard = true
+    } else if kind == "media" {
+        let next = MediaState {
+            title: top_text(event, "title") ?? "",
+            artist: top_text(event, "artist") ?? "",
+            album: top_text(event, "album") ?? "",
+            playing: top_bool(event, "playing") ?? false,
+            pos: top_i64(event, "pos") ?? 0i64,
+            length: top_i64(event, "length") ?? 0i64,
+            can_play: top_bool(event, "canPlay") ?? false,
+            can_pause: top_bool(event, "canPause") ?? false,
+            can_next: top_bool(event, "canNext") ?? false,
+            can_prev: top_bool(event, "canPrev") ?? false,
+            can_seek: top_bool(event, "canSeek") ?? false,
+        }
+        if st.media_valid && media_equal(st.media, next) { return }
+        let body = media_body(next)
+        let pid = take_id(mut st)
+        resp.sends.push(build_packet(pid, "kdeconnect.mpris", body))
+        st.media = next
+        st.media_valid = true
+    } else if kind == "transport" {
+        // On a fresh Mac connection, forget what was last sent while disconnected: the
+        // previous sends were dropped, so the Android side re-publishes media/battery/clipboard
+        // and the core must emit them again instead of deduplicating them away.
+        if (top_text(event, "state") ?? "") == "connected" {
+            st.has_clipboard = false
+            st.last_clipboard = ""
+            st.media_valid = false
+            st.battery_valid = false
+        }
+    } else if kind == "battery" {
+        let raw_charge = top_i64(event, "charge") ?? 0i64
+        let charge = if raw_charge < 0i64 { 0i64 } else if raw_charge > 100i64 { 100i64 } else { raw_charge }
+        let charging = top_bool(event, "charging") ?? false
+        if st.battery_valid && st.battery_charge == charge && st.battery_charging == charging { return }
+        let body = battery_body(charge, charging)
+        let pid = take_id(mut st)
+        resp.sends.push(build_packet(pid, "kdeconnect.battery", body))
+        st.battery_charge = charge
+        st.battery_charging = charging
+        st.battery_valid = true
+    } else {
+        return
+    }
+}

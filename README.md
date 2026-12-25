@@ -1,14 +1,14 @@
 # btether
 
-KDE Connect client for macOS. Blood protocol daemon + native AppKit menu bar + on-demand SwiftUI window.
+KDE Connect-compatible client for macOS. Blood protocol daemon + native AppKit menu bar + on-demand SwiftUI window.
 
-Reuses your existing Tether pairing (`~/Library/Application Support/Tether/identity.p12`), so the phone does not need to be paired again.
+Includes its own Android companion app in [`android/`](android/README.md) (Blood protocol core + thin Java glue), so the phone no longer needs KDE Connect Android. The Mac app still reuses your existing Tether pairing identity (`~/Library/Application Support/Tether/identity.p12`); switching the phone to the bundled app is a small config update, not a re-pair of the Mac.
 
 ## Features
 
 - **Connection:** UDP discovery on 1716, outbound dial fallback, TLS with pinned peer certificate and post-TLS device-ID check.
-- **Clipboard:** Mac → phone automatic. Phone → Mac automatic on Android 10+ only with the one-time READ_LOGS workaround (see below); otherwise use KDE Connect's Send Clipboard action.
-- **Notifications:** native macOS banners; inline reply/dismiss; OTP detection copies codes straight to the Mac clipboard.
+- **Clipboard:** Mac → phone automatic. Phone → Mac automatic while the btether Android app is focused, or one tap on **Send clipboard** in its notification (Android 10+ blocks background reads by ordinary apps). The legacy KDE Connect READ_LOGS workaround remains below.
+- **Notifications:** native macOS banners; inline reply/dismiss; OTP detection copies codes straight to the Mac clipboard. The bundled Android app mirrors notifications, inline replies and dismissals; Android 15+ hides OTP/2FA text from non-trusted listeners.
 - **SMS:** threads, contacts, history, composer, attachments.
 - **Files:** send/receive over pinned TLS payload side channel (1739–1764), async sends, downloads to `~/Downloads`.
 - **Media:** play/pause/next/prev, volume, seek, album art, progress; phone can also control this Mac as a player/volume sink.
@@ -38,14 +38,19 @@ open btether.app
 
 Requires Blood and macOS 13+ with Xcode Command Line Tools.
 
-## Requirements on the phone
+## Android companion app
 
-- KDE Connect Android paired with Tether.
-- Same Wi-Fi network as the Mac.
+Install [`android/btether-debug.apk`](android/btether-debug.apk) (arm64-v8a, Android 9+, debug-signed) on the phone, or build it with `cd android && ./build-core.sh && ./build-apk.sh`.
 
-## True automatic phone → Mac clipboard (optional, one-time)
+1. Open **btether**; allow notifications, grant notification access, allow unrestricted battery, then **Start btether service**.
+2. Tap **Copy Mac config** and merge its `peer_id`, `peer_fp`, `peer_ip` lines into `~/.config/btether/config` on the Mac (literal `key=value`, no quotes). Restart `btether.app`.
+3. Same Wi-Fi as the Mac; disable/uninstall KDE Connect Android so it does not hold port 1716.
 
-Android 10+ blocks background clipboard reads. KDE Connect's supported workaround needs two grants:
+The bundled app covers notifications (mirror/reply/dismiss), clipboard both ways, play/pause/next/previous media control, battery, find-phone, ping and UDP discovery. The phone pins the first Mac certificate it completes TLS with; clear the pin in the app to pair a different Mac. Details, limitations and verification are in [`android/README.md`](android/README.md).
+
+## Legacy KDE Connect Android
+
+The Mac daemon still speaks to KDE Connect Android using the existing Tether identity. For automatic phone → Mac clipboard with KDE Connect, Android 10+ needs its supported log/overlay workaround:
 
 ```sh
 adb -d shell pm grant org.kde.kdeconnect_tp android.permission.READ_LOGS
@@ -53,7 +58,7 @@ adb -d shell appops set org.kde.kdeconnect_tp SYSTEM_ALERT_WINDOW allow
 adb -d shell am force-stop org.kde.kdeconnect_tp
 ```
 
-Works over USB debugging or wireless adb. Also available in **Settings → Phone Notes → Run ADB Auto-Sync Setup** and `scripts/enable-android-clipboard-sync.sh`. No adb is needed after the one-time grant.
+Works over USB debugging or wireless adb via `scripts/enable-android-clipboard-sync.sh`; no adb is needed after the one-time grant. On Android 16 with KDE Connect 1.37.6 this workaround currently does not capture clipboard changes, which is why the bundled Android app uses focused reads plus the one-tap notification action instead.
 
 ## Config and data
 
@@ -84,17 +89,19 @@ Works over USB debugging or wireless adb. Also available in **Settings → Phone
 
 - `blood test` — 11 unit tests.
 - `sh tests/run_mock_test.sh` — 44-check mock-phone suite (protocol, media player validation, files, SMS, contacts, notifications, OTP copy, commands). Quit `btether.app` first; ports 1716/17416 must be free.
+- Android app: `cd android && ./build-core.sh` (13 Blood core tests) and `python3 test/emulator_e2e.py` (42 checks on an Android 16 arm64 emulator/device) plus `python3 test/pin_test.py` (5 checks). See [`android/README.md`](android/README.md).
 
 ## Not implemented yet
 
 - Finder drive (SFTP/SSH + ADB + NFS mount)
-- Pairing/re-pair UI and unpair
+- Pairing/re-pair UI and unpair (Mac + Android pairing screens)
 - mDNS/Bonjour, Tailscale, multi-device
 - Presenter laser overlay and floating call card
 - Auto-update and notarized signing
 
 ## Layout
 
+- `android/` — Android companion app (Blood core + Java glue + APK + E2E tests)
 - `main.blood` — protocol, daemon loop, CLI, control commands
 - `kdc_tls.m` — TLS/sockets, payload transfers, CoreAudio/MediaRemote, pasteboard, menu bar, OTP detector
 - `app/popover.m` — standalone popover renderer

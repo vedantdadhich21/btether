@@ -1,0 +1,147 @@
+/// JNI bridge for `com.vedantdadhich.btether.BloodCore`.
+///
+/// Java passes UTF-8 JSON `byte[]` lines and receives UTF-8 JSON response `byte[]` envelopes:
+/// `{"send":[<packet line>, ...],"actions":[<action object>, ...]}`.
+/// Per-call state lives in a `std.hot` box; `glue.c` maps its opaque handle to a small
+/// positive token so the Java `long` handle is always > 0.
+namespace btether;
+
+pub fn main() -> () {}
+
+extern service BtetherGlue {
+    fn handle_wrap(hot: u64) -> i64 = "btether_handle_wrap";
+    fn handle_unwrap(token: i64) -> u64 = "btether_handle_unwrap";
+    fn handle_free(token: i64) -> () = "btether_handle_free";
+}
+
+priv fn wrap_handle(hot: u64) -> i64 needs { BtetherGlue } {
+    BtetherGlue.handle_wrap(hot)
+}
+
+priv fn unwrap_handle(token: i64) -> u64 needs { BtetherGlue } {
+    BtetherGlue.handle_unwrap(token)
+}
+
+priv fn free_handle(token: i64) needs { BtetherGlue } {
+    BtetherGlue.handle_free(token)
+}
+
+priv const EMPTY_RESPONSE: str = "{\"send\":[],\"actions\":[]}"
+
+priv fn read_jbytes(env: jni.JniEnv, raw: u64) -> Option<Vec<u8>> needs { std.Unsafe, jni.JniCall } {
+    if raw == 0u64 { return .None }
+    let arr = jni.JByteArray.from_raw(raw)
+    let len: i32 = try { jni.get_array_length(env, arr)? } catch { _ => { return .None } }
+    if len < 0 { return .None }
+    let n: u64 = len.to_u64()
+    let bytes: Vec<u8> = Vec.with_capacity<u8>(n)
+    for _ in 0..n {
+        bytes.push(0u8)
+    }
+    if n > 0u64 {
+        let _ = try { jni.get_byte_array_region(env, arr, 0, mut bytes)? } catch { _ => { return .None } }
+    }
+    .Some(bytes)
+}
+
+priv fn write_jbytes(env: jni.JniEnv, data: [u8]) -> u64 needs { std.Unsafe, jni.JniCall } {
+    let n: u64 = data.len()
+    if n > std.i32.MAX.to_u64() { return 0u64 }
+    let arr = try { jni.new_byte_array(env, n.to_i32())? } catch { _ => { return 0u64 } }
+    if n > 0u64 {
+        let _ = try { jni.set_byte_array_region(env, arr, 0, data)? } catch { _ => { return 0u64 } }
+    }
+    jni.JByteArray.raw(arr)
+}
+
+/// Java: `private static native int nativeVersion();` -> returns 1.
+@export("Java_com_vedantdadhich_btether_BloodCore_nativeVersion")
+pub fn native_version(env: u64, cls: u64) -> i32 {
+    let _ = env
+    let _ = cls
+    1
+}
+
+/// Java: `private static native long nativeCreate(byte[] filesDir);` -> handle > 0, or 0 on failure.
+@export("Java_com_vedantdadhich_btether_BloodCore_nativeCreate")
+pub fn native_create(env: u64, cls: u64, files_dir: u64) -> i64 {
+    let _ = env
+    let _ = cls
+    let _ = files_dir
+    let state = State.new()
+    let hot = match std.hot.try_box_new<State>(move state) {
+        .Ok(h) => h,
+        .Err(_) => return 0i64,
+    }
+    provide { BtetherGlue } {
+        let token = wrap_handle(hot)
+        if token <= 0i64 {
+            let _ = std.hot.try_box_drop<State>(hot)
+            return 0i64
+        }
+        return token
+    }
+    0i64
+}
+
+/// Java: `private static native byte[] nativeOnPacket(long handle, byte[] line);`
+@export("Java_com_vedantdadhich_btether_BloodCore_nativeOnPacket")
+pub fn native_on_packet(env_raw: u64, cls: u64, handle: i64, line: u64) -> u64 {
+    let _ = cls
+    let hot = provide { BtetherGlue } { unwrap_handle(handle) }
+    if hot == 0u64 { return 0u64 }
+    provide { std.Unsafe } {
+        provide { jni.JniCall } {
+            let env = jni.JniEnv.from_raw(env_raw)
+            let input: Vec<u8> = match read_jbytes(env, line) {
+                .Some(bytes) => bytes,
+                .None => Vec.with_capacity<u8>(0u64),
+            }
+            let .Some(state) = std.hot.try_box_take<State>(hot) else {
+                return write_jbytes(env, EMPTY_RESPONSE)
+            }
+            defer { std.hot.box_put<State>(hot, move state) }
+            let envelope: str = on_packet_bytes(mut state, input)
+            return write_jbytes(env, envelope)
+        }
+    }
+    0u64
+}
+
+/// Java: `private static native byte[] nativeOnEvent(long handle, byte[] eventJson);`
+@export("Java_com_vedantdadhich_btether_BloodCore_nativeOnEvent")
+pub fn native_on_event(env_raw: u64, cls: u64, handle: i64, event_bytes: u64) -> u64 {
+    let _ = cls
+    let hot = provide { BtetherGlue } { unwrap_handle(handle) }
+    if hot == 0u64 { return 0u64 }
+    provide { std.Unsafe } {
+        provide { jni.JniCall } {
+            let env = jni.JniEnv.from_raw(env_raw)
+            let input: Vec<u8> = match read_jbytes(env, event_bytes) {
+                .Some(bytes) => bytes,
+                .None => Vec.with_capacity<u8>(0u64),
+            }
+            let .Some(state) = std.hot.try_box_take<State>(hot) else {
+                return write_jbytes(env, EMPTY_RESPONSE)
+            }
+            defer { std.hot.box_put<State>(hot, move state) }
+            let envelope: str = on_event_bytes(mut state, input)
+            return write_jbytes(env, envelope)
+        }
+    }
+    0u64
+}
+
+/// Java: `private static native void nativeDestroy(long handle);`
+@export("Java_com_vedantdadhich_btether_BloodCore_nativeDestroy")
+pub fn native_destroy(env: u64, cls: u64, handle: i64) {
+    let _ = env
+    let _ = cls
+    provide { BtetherGlue } {
+        let hot = unwrap_handle(handle)
+        if hot == 0u64 { return }
+        free_handle(handle)
+        let _ = std.hot.try_box_drop<State>(hot)
+        return
+    }
+}

@@ -1,0 +1,6 @@
+Workspace {
+    members: [
+        "pkg/jni",
+        "apps/*",
+    ]
+}

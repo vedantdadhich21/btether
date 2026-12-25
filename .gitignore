@@ -12,3 +12,10 @@ tests/mock_key.pem
 tests/mock_cert.pem
 tests/mock.env
 /btether.app
+/android/build/
+/android/libbtether.so
+/android/test/helper/build/
+/android/test/helper/debug.keystore
+/android/test/.mock-mac/
+/android/test/__pycache__/
+/android/android/debug.keystore
