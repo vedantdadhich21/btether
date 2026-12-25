@@ -342,6 +342,16 @@ static int bt_set_common_opts(int fd) {
     int one = 1;
     setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    // Detect a peer that vanished (Wi-Fi off / network change) within ~a minute instead of
+    // holding a stale "connected" socket: idle 30s, probe every 10s, 3 strikes. The daemon
+    // then drops active and the dial fallback (LAN -> peer_alt) engages on its own.
+    setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+    int idleSec = 30;
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPALIVE, &idleSec, sizeof(idleSec));
+    int intSec = 10;
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intSec, sizeof(intSec));
+    int cnt = 3;
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof(cnt));
     return 0;
 }
 
@@ -487,7 +497,9 @@ static int bt_resolve_ipv4(const char *host, struct sockaddr_in *out) {
     hints.ai_socktype = SOCK_STREAM;
     struct addrinfo *res = NULL;
     if (getaddrinfo(host, NULL, &hints, &res) != 0 || !res) return -1;
+    uint16_t port = out->sin_port;  // resolved addr has port 0 (NULL service): preserve caller's
     *out = *(struct sockaddr_in *)res->ai_addr;
+    out->sin_port = port;
     freeaddrinfo(res);
     return 0;
 }
@@ -518,7 +530,7 @@ int bt_connect(const char *ip, size_t ip_len, int port, const char *identity_lin
         return -3;
     }
     if (cr != 0) {
-        if (bt_wait_io(fd, POLLOUT, 2000) <= 0) { close(fd); return -3; }
+        if (bt_wait_io(fd, POLLOUT, 6000) <= 0) { close(fd); return -3; }
         int soerr = 0; socklen_t sl = sizeof(soerr);
         if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &sl) != 0 || soerr != 0) { close(fd); return -3; }
     }
@@ -1125,7 +1137,7 @@ long long bt_payload_fetch(const char *host, size_t hlen, int port, long long si
     int cr = connect(fd, (struct sockaddr *)&a, sizeof(a));
     if (cr != 0 && errno != EINPROGRESS) { close(fd); return -4; }
     if (cr != 0) {
-        if (bt_wait_io(fd, POLLOUT, 2500) <= 0) { close(fd); return -4; }
+        if (bt_wait_io(fd, POLLOUT, 8000) <= 0) { close(fd); return -4; }
         int soerr = 0; socklen_t sl = sizeof(soerr);
         if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &sl) != 0 || soerr != 0) { close(fd); return -4; }
     }
