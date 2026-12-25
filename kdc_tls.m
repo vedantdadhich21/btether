@@ -1515,6 +1515,8 @@ static void bt_draw_circle_icon(NSString *symbol, NSPoint center, CGFloat radius
 @property (nonatomic, assign) BOOL closing;
 @property (nonatomic, strong) NSStatusItem *statusItem;
 @property (nonatomic, strong) NSPopover *popover;
+@property (nonatomic, strong) id popoverGlobalMonitor;
+@property (nonatomic, strong) id popoverLocalMonitor;
 @property (nonatomic, strong) BtPopoverView *popoverView;
 @property (nonatomic, strong) NSTask *popoverTask;
 @property (nonatomic, strong) BtPopoverPanel *panel;
@@ -1820,6 +1822,7 @@ static BTUI *g_bt_ui = nil;
     [pb setString:s forType:NSPasteboardTypeString];
 }
 - (void)sendFiles:(id)sender {
+    if (self.popover && self.popover.isShown) [self.popover performClose:nil];
     NSOpenPanel *panel = [NSOpenPanel openPanel];
     panel.canChooseFiles = YES; panel.canChooseDirectories = NO; panel.allowsMultipleSelection = YES; panel.prompt = @"Send";
     [NSApp activateIgnoringOtherApps:YES];
@@ -1860,55 +1863,81 @@ static BTUI *g_bt_ui = nil;
     self.active = YES;
 }
 
+- (void)ensurePopover {
+    if (self.popover) return;
+    CGFloat h = [self preferredHeight];
+    self.popoverView = [[BtPopoverView alloc] initWithFrame:NSMakeRect(0, 0, 344.0, h)];
+    self.popoverView.controller = self;
+    NSViewController *vc = [[NSViewController alloc] initWithNibName:nil bundle:nil];
+    vc.view = self.popoverView;
+    self.popover = [[NSPopover alloc] init];
+    self.popover.contentViewController = vc;
+    // ApplicationDefined + our own monitors below: Transient dismissal is
+    // unreliable for an accessory app driven by a custom event pump (it may
+    // never become active), which is how the old helper panel got stuck open.
+    self.popover.behavior = NSPopoverBehaviorApplicationDefined;
+    self.popover.animates = YES;
+    self.popover.delegate = self;
+    self.popover.contentSize = NSMakeSize(344.0, h);
+}
+
 - (void)showPopover:(id)sender {
-    NSString *pidPath = [NSHomeDirectory() stringByAppendingPathComponent:@".cache/btether/popover.pid"];
-    NSString *closePath = [NSHomeDirectory() stringByAppendingPathComponent:@".cache/btether/popover.close"];
-    int existingPid = 0;
-    NSString *pidRaw = [NSString stringWithContentsOfFile:pidPath encoding:NSUTF8StringEncoding error:nil];
-    if (pidRaw.length) existingPid = pidRaw.intValue;
-    if (existingPid > 0 && kill((pid_t)existingPid, 0) == 0) {
-        [@"1" writeToFile:closePath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    // Real in-process NSPopover: anchored to the status item, dismissed by
+    // AppKit on outside click / Esc (Transient). Created lazily on first
+    // show and released in popoverDidClose so idle memory stays lean.
+    // (Previously this spawned a helper process with a hand-positioned panel,
+    // file-based toggle/close polling — looked wrong and got stuck.)
+    fprintf(stderr, "[btether] showPopover called shown=%d buttonFrame=%s\n", (self.popover && self.popover.isShown) ? 1 : 0,
+            self.statusItem.button.window ? NSStringFromRect(self.statusItem.button.window.frame).UTF8String : "(no window)");
+    if (self.popover && self.popover.isShown) {
+        [self.popover performClose:nil];
         return;
     }
-    [[NSFileManager defaultManager] removeItemAtPath:pidPath error:nil];
-    [[NSFileManager defaultManager] removeItemAtPath:closePath error:nil];
-    // Snapshot current state so the popover paints immediately on launch.
-    NSMutableString *snap = [NSMutableString string];
-    [snap appendFormat:@"connected\t%d\n", self.connected ? 1 : 0];
-    [snap appendFormat:@"peer_name\t%@\n", self.peerName ?: @""];
-    [snap appendFormat:@"peer_ip\t%@\n", self.peerIP ?: @""];
-    [snap appendFormat:@"battery\t%@\n", self.batteryText ?: @""];
-    [snap appendFormat:@"signal\t%@\n", self.signalText ?: @""];
-    [snap appendFormat:@"media_title\t%@\n", self.mediaTitleText ?: @""];
-    [snap appendFormat:@"media_artist\t%@\n", self.mediaArtistText ?: @""];
-    [snap appendFormat:@"media_playing\t%d\n", self.playing ? 1 : 0];
-    [snap appendFormat:@"media_art\t%@\n", self.lastArtPath ?: @""];
-    [snap appendFormat:@"call_who\t%@\n", self.callWho ?: @""];
-    [snap appendFormat:@"call_state\t%d\n", self.callState];
-    [snap appendFormat:@"can_lock\t%d\n", self.canLock ? 1 : 0];
-    NSString *snapPath = [NSHomeDirectory() stringByAppendingPathComponent:@".cache/btether/popover_snapshot.tsv"];
-    [snap writeToFile:snapPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
-    NSRect b = self.statusItem.button.bounds;
-    NSRect wr = [self.statusItem.button.window convertRectToScreen:[self.statusItem.button convertRect:b toView:nil]];
-    CGFloat x = NSMidX(wr);
-    CGFloat topY = NSMinY(wr) - 4.0;
-    NSString *helper = [[[NSBundle mainBundle].bundlePath stringByAppendingPathComponent:@"Contents/Library/Helpers"] stringByAppendingPathComponent:@"btether-popover"];
-    NSString *exe = [[NSFileManager defaultManager] isExecutableFileAtPath:helper] ? helper : NSBundle.mainBundle.executablePath;
-    NSTask *t = [[NSTask alloc] init];
-    t.executableURL = [NSURL fileURLWithPath:exe];
-    if ([exe isEqualToString:helper]) {
-        t.arguments = @[[NSString stringWithFormat:@"%.1f", x], [NSString stringWithFormat:@"%.1f", topY]];
-    } else {
-        t.arguments = @[@"--popover", [NSString stringWithFormat:@"%.1f", x], [NSString stringWithFormat:@"%.1f", topY]];
-    }
-    t.standardOutput = [NSFileHandle fileHandleWithNullDevice];
-    t.standardError = [NSFileHandle fileHandleWithNullDevice];
+    [self ensurePopover];
+    [self refreshPopover];
+    self.statusItem.button.highlighted = YES;
+    [self.popover showRelativeToRect:self.statusItem.button.bounds ofView:self.statusItem.button preferredEdge:NSRectEdgeMinY];
+    [self.popoverView setNeedsDisplay:YES];
+    [self installPopoverMonitors];
+}
+
+- (void)removePopoverMonitors {
+    if (self.popoverGlobalMonitor) { [NSEvent removeMonitor:self.popoverGlobalMonitor]; self.popoverGlobalMonitor = nil; }
+    if (self.popoverLocalMonitor) { [NSEvent removeMonitor:self.popoverLocalMonitor]; self.popoverLocalMonitor = nil; }
+}
+
+- (void)installPopoverMonitors {
+    [self removePopoverMonitors];
     __weak BTUI *weakSelf = self;
-    t.terminationHandler = ^(NSTask *task) {
-        dispatch_async(dispatch_get_main_queue(), ^{ if (weakSelf) weakSelf.popoverTask = nil; });
-    };
-    NSError *err = nil;
-    if ([t launchAndReturnError:&err]) self.popoverTask = t;
+    self.popoverGlobalMonitor = [NSEvent addGlobalMonitorForEventsMatchingMask:(NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown) handler:^(NSEvent *event) {
+        BTUI *s = weakSelf;
+        if (!s || !s.popover.isShown) return;
+        NSPoint p = NSEvent.mouseLocation;  // screen coords, bottom-left origin
+        CGFloat screenH = NSScreen.mainScreen.frame.size.height;
+        if (p.y > screenH - 46.0) return;  // menu-bar strip: status-item clicks toggle via showPopover:
+        NSWindow *pw = s.popover.contentViewController.view.window;
+        if (pw && !NSPointInRect(p, pw.frame)) {
+            dispatch_async(dispatch_get_main_queue(), ^{ [s closePopoverAnimated]; });
+        }
+    }];
+    self.popoverLocalMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:(NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown | NSEventMaskKeyDown) handler:^NSEvent *(NSEvent *event) {
+        BTUI *s = weakSelf;
+        if (!s || !s.popover.isShown) return event;
+        if (event.type == NSEventTypeKeyDown && event.keyCode == 53) {
+            dispatch_async(dispatch_get_main_queue(), ^{ [s closePopoverAnimated]; });
+            return nil;
+        }
+        if (event.type == NSEventTypeLeftMouseDown || event.type == NSEventTypeRightMouseDown) {
+            NSPoint p = event.window ? [event.window convertPointToScreen:event.locationInWindow] : NSEvent.mouseLocation;
+            CGFloat screenH = NSScreen.mainScreen.frame.size.height;
+            if (p.y > screenH - 46.0) return event;  // status-item click: toggle handled by showPopover:
+            NSWindow *pw = s.popover.contentViewController.view.window;
+            if (pw && !NSPointInRect(p, pw.frame)) {
+                dispatch_async(dispatch_get_main_queue(), ^{ [s closePopoverAnimated]; });
+            }
+        }
+        return event;
+    }];
 }
 
 - (CGFloat)preferredHeight {
@@ -1928,6 +1957,10 @@ static BTUI *g_bt_ui = nil;
     if (self.standalone && self.panel) {
         NSRect f = NSMakeRect(self.anchorX - 172.0, self.anchorTopY - h, 344.0, h);
         [self.panel setFrame:f display:YES];
+    } else if (self.popover) {
+        if (fabs(self.popover.contentSize.width - 344.0) > 0.5 || fabs(self.popover.contentSize.height - h) > 0.5) {
+            self.popover.contentSize = NSMakeSize(344.0, h);
+        }
     }
 }
 
@@ -1945,6 +1978,14 @@ static BTUI *g_bt_ui = nil;
 }
 
 - (void)popoverDidClose:(NSNotification *)notification {
+    fprintf(stderr, "[btether] popoverDidClose\n");
+    [self removePopoverMonitors];
+    if (self.statusItem) self.statusItem.button.highlighted = NO;
+    if (!self.standalone) {
+        // Tear down so the popover/view are freed while idle; recreated lazily on next show.
+        self.popover = nil;
+        self.popoverView = nil;
+    }
 }
 
 - (NSString *)ctlRequest:(NSString *)req {
@@ -1993,7 +2034,11 @@ static BTUI *g_bt_ui = nil;
 }
 
 - (void)closePopoverAnimated {
-    if (!self.standalone || !self.panel || self.closing) { [NSApp terminate:nil]; return; }
+    if (!self.standalone) {
+        if (self.popover && self.popover.isShown) [self.popover performClose:nil];
+        return;
+    }
+    if (!self.panel || self.closing) { [NSApp terminate:nil]; return; }
     self.closing = YES;
     self.panel.ignoresMouseEvents = YES;
     [NSAnimationContext runAnimationGroup:^(NSAnimationContext *context) {
