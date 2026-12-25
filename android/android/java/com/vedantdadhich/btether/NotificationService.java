@@ -32,6 +32,7 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -72,9 +73,14 @@ public class NotificationService extends NotificationListenerService {
     private boolean mediaRegistered;
 
     // Album artwork cache (main thread only): JPEG bytes served to the Mac on request.
-    private Bitmap lastArtBitmap;
+    // Only the compressed JPEG + a cheap fingerprint key are retained — never the full-size
+    // source bitmap — and re-encoding is skipped while the fingerprint is unchanged.
     private byte[] lastArtJpeg;
     private String lastArtUrl = "";
+    private String lastArtKey = "";
+
+    // PackageManager label lookups per package (notifications can arrive frequently).
+    private final Map<String, String> appLabelCache = new HashMap<>();
 
     private static final class ReplyTarget {
         final String key;
@@ -603,6 +609,8 @@ public class NotificationService extends NotificationListenerService {
                 album = nz(md.getString(MediaMetadata.METADATA_KEY_ALBUM));
                 length = md.getLong(MediaMetadata.METADATA_KEY_DURATION);
                 artUrl = ensureArtwork(md);
+            } else {
+                clearArtworkCache();
             }
         } catch (Throwable t) {
             Log.w(TAG, "media metadata read failed: " + t);
@@ -658,9 +666,9 @@ public class NotificationService extends NotificationListenerService {
     }
 
     private void clearArtworkCache() {
-        lastArtBitmap = null;
         lastArtJpeg = null;
         lastArtUrl = "";
+        lastArtKey = "";
     }
 
     /**
@@ -674,7 +682,8 @@ public class NotificationService extends NotificationListenerService {
             clearArtworkCache();
             return "";
         }
-        if (b == lastArtBitmap && lastArtJpeg != null) return lastArtUrl;
+        String key = artworkKey(md, b);
+        if (key.equals(lastArtKey) && lastArtJpeg != null) return lastArtUrl;
         try {
             Bitmap scaled = b;
             int maxDim = Math.max(b.getWidth(), b.getHeight());
@@ -693,7 +702,7 @@ public class NotificationService extends NotificationListenerService {
                 return "";
             }
             String url = "btether://art/" + sha256Hex16(jpeg);
-            lastArtBitmap = b;
+            lastArtKey = key;
             lastArtJpeg = jpeg;
             lastArtUrl = url;
             Log.i(TAG, "album art ready " + url + " bytes=" + jpeg.length
@@ -704,6 +713,29 @@ public class NotificationService extends NotificationListenerService {
             clearArtworkCache();
             return "";
         }
+    }
+
+    /** Cheap artwork fingerprint: track identity + dimensions + a 4x4 sampled-pixel grid. */
+    private String artworkKey(MediaMetadata md, Bitmap b) {
+        StringBuilder sb = new StringBuilder(128);
+        sb.append(b.getWidth()).append('x').append(b.getHeight()).append('|');
+        sb.append(md.getString(MediaMetadata.METADATA_KEY_TITLE)).append('|');
+        sb.append(md.getString(MediaMetadata.METADATA_KEY_ARTIST)).append('|');
+        sb.append(md.getString(MediaMetadata.METADATA_KEY_ALBUM)).append('|');
+        sb.append(md.getLong(MediaMetadata.METADATA_KEY_DURATION)).append('|');
+        int w = b.getWidth();
+        int h = b.getHeight();
+        for (int gy = 0; gy < 4; gy++) {
+            for (int gx = 0; gx < 4; gx++) {
+                int x = w <= 1 ? 0 : (gx * (w - 1)) / 3;
+                int y = h <= 1 ? 0 : (gy * (h - 1)) / 3;
+                try {
+                    sb.append(Integer.toHexString(b.getPixel(x, y))).append(',');
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        return sb.toString();
     }
 
     private Bitmap readArtworkBitmap(MediaMetadata md) {
@@ -892,11 +924,17 @@ public class NotificationService extends NotificationListenerService {
     }
 
     private String appLabel(String pkg) {
+        String cached = appLabelCache.get(pkg);
+        if (cached != null) return cached;
         try {
             PackageManager pm = getPackageManager();
             android.content.pm.ApplicationInfo ai = pm.getApplicationInfo(pkg, 0);
             CharSequence label = pm.getApplicationLabel(ai);
-            if (label != null && label.length() > 0) return label.toString();
+            if (label != null && label.length() > 0) {
+                String text = label.toString();
+                appLabelCache.put(pkg, text);
+                return text;
+            }
             return "";
         } catch (Throwable t) {
             return "";

@@ -162,7 +162,12 @@ Album art was verified with a real playing session: the artwork (300×300 JPEG) 
 the Mac over the payload side channel and saved as `~/.cache/btether/albumart.img` for the
 popover/window thumbnail. The QS tile service and widget provider are registered on-device;
 their tap target is the same transparent clipboard reader proven via the service notification's
-**Send clipboard** action.
+**Send clipboard** action. Re-verified after the optimization pass (artwork fingerprint/key
+caching without retaining source bitmaps or re-encoding unchanged art, cached package labels,
+WebP launcher icons — APK 185,547 bytes — and a leaner Mac UI loop with one state read per
+iteration and a 100 ms poll): Mac mock suite PASS, capability guards, notification
+mirror/dismiss, clipboard both ways and artwork fetch (one encode per distinct artwork, cache
+hits after) all live-checked on the phone.
 
 ## Blood on Android — findings
 

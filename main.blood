@@ -373,6 +373,15 @@ priv fn state_get(home: str, key: str) -> str needs { std.sys.Fs } {
     ""
 }
 
+priv fn state_get_in(cur: str, key: str) -> str {
+    for line in cur.lines() {
+        if line.is_empty() { continue }
+        let t: u64 = try { line.find("\t")? } catch { NotFound { .. } => line.len }
+        if t < line.len && line[0..t] == key { return line[t + 1u64..line.len].clone() }
+    }
+    ""
+}
+
 priv fn peer_has(home: str, key: str, cap: str) -> bool needs { std.sys.Fs } {
     let caps: str = state_get(home, key)
     if caps.is_empty() { return true }
@@ -1497,7 +1506,7 @@ priv fn run_daemon(peer_id_cfg: str, peer_fp_cfg: str, peer_ip_cfg: str, device_
     let running: bool = true
 
     while running {
-        let bits: i32 = Kdc.poll(listener_fd, udp_fd, ctl_fd, if ui_on { 45i32 } else { 500i32 })
+        let bits: i32 = Kdc.poll(listener_fd, udp_fd, ctl_fd, if ui_on { 100i32 } else { 500i32 })
         let now: u64 = std.sys.Clock.now() / 1_000_000u64
 
         // Broadcast discovery only while disconnected; announcing while connected
@@ -1919,21 +1928,23 @@ priv fn run_daemon(peer_id_cfg: str, peer_fp_cfg: str, peer_ip_cfg: str, device_
         }
 
         // Native menu-bar UI (inside this process when running as btether.app).
+        // One state-file read per loop iteration feeds all UI fields (was one read per field).
         if ui_on {
-            let u_peer: str = state_get(home, "peer_name")
-            let u_bat: str = state_get(home, "battery")
+            let state_raw: str = read_file("$home/.cache/btether/state.tsv")
+            let u_peer: str = state_get_in(state_raw, "peer_name")
+            let u_bat: str = state_get_in(state_raw, "battery")
             let charging_i: i32 = if u_bat.contains("charging=true") { 1i32 } else { 0i32 }
             let bat_short: str = if u_bat.is_empty() { "" } else { u_bat[0..(try { u_bat.find(" ")? } catch { NotFound { .. } => u_bat.len })] }
-            let u_sig: str = state_get(home, "signal")
+            let u_sig: str = state_get_in(state_raw, "signal")
             let sig_short: str = if u_sig.is_empty() { "" } else { u_sig[0..(try { u_sig.find(" ")? } catch { NotFound { .. } => u_sig.len })] }
-            let u_title: str = state_get(home, "media_title")
-            let u_artist: str = state_get(home, "media_artist")
-            let u_playing_i: i32 = if state_get(home, "media_playing") == "true" { 1i32 } else { 0i32 }
-            let u_art: str = state_get(home, "media_art")
-            let u_call: str = state_get(home, "call")
-            let u_callwho: str = state_get(home, "call_who")
+            let u_title: str = state_get_in(state_raw, "media_title")
+            let u_artist: str = state_get_in(state_raw, "media_artist")
+            let u_playing_i: i32 = if state_get_in(state_raw, "media_playing") == "true" { 1i32 } else { 0i32 }
+            let u_art: str = state_get_in(state_raw, "media_art")
+            let u_call: str = state_get_in(state_raw, "call")
+            let u_callwho: str = state_get_in(state_raw, "call_who")
             let call_n: i32 = if u_call == "ringing" { 1i32 } else if u_call == "talking" { 2i32 } else { 0i32 }
-            let caps_now: str = state_get(home, "peer_incoming_caps")
+            let caps_now: str = state_get_in(state_raw, "peer_incoming_caps")
             let can_lock_i: i32 = if csv_has(caps_now, "kdeconnect.lock.request") { 1i32 } else { 0i32 }
             let _ = Kdc.ui_update(if active >= 0i32 { 1i32 } else { 0i32 }, u_peer, peer_ip, bat_short, charging_i, sig_short, u_title, u_artist, u_playing_i, u_art, u_callwho, call_n, can_lock_i)
             let _ = Kdc.ui_pump()
