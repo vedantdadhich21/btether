@@ -179,6 +179,22 @@ test "media album art url flows and art request/offer round trip" {
     assert st.next_id == 4u64
 }
 
+test "file offer, share text, and incoming share request round trip" {
+    let st = State.new()
+    let offer = "{\"type\":\"file_offer\",\"name\":\"photo.jpg\",\"size\":54321,\"port\":17441,\"time\":1798000000000}"
+    let r1 = on_event_bytes(mut st, offer)
+    assert r1 == "{\"send\":[\"{\\\"id\\\":1,\\\"type\\\":\\\"kdeconnect.share.request\\\",\\\"body\\\":{\\\"filename\\\":\\\"photo.jpg\\\",\\\"creationTime\\\":1798000000000,\\\"lastModified\\\":1798000000000,\\\"open\\\":false,\\\"numberOfFiles\\\":1,\\\"totalPayloadSize\\\":54321},\\\"payloadSize\\\":54321,\\\"payloadTransferInfo\\\":{\\\"port\\\":17441}}\"],\"actions\":[]}"
+    assert on_event_bytes(mut st, "{\"type\":\"file_offer\",\"name\":\"x\",\"size\":0,\"port\":17441}") == EMPTY
+    let txt = "{\"type\":\"share_text\",\"text\":\"hello \\\"mac\\\"\"}"
+    let r2 = on_event_bytes(mut st, txt)
+    assert r2 == "{\"send\":[\"{\\\"id\\\":2,\\\"type\\\":\\\"kdeconnect.share.request\\\",\\\"body\\\":{\\\"text\\\":\\\"hello \\\\\\\"mac\\\\\\\"\\\"}}\"],\"actions\":[]}"
+    let incoming = "{\"id\":77,\"type\":\"kdeconnect.share.request\",\"body\":{\"filename\":\"doc.pdf\",\"creationTime\":1,\"lastModified\":1,\"open\":false,\"numberOfFiles\":1,\"totalPayloadSize\":999},\"payloadSize\":999,\"payloadTransferInfo\":{\"port\":17442}}"
+    let r3 = on_packet_bytes(mut st, incoming)
+    assert r3 == "{\"send\":[],\"actions\":[{\"type\":\"file_fetch\",\"name\":\"doc.pdf\",\"size\":999,\"port\":17442}]}"
+    assert on_packet_bytes(mut st, "{\"type\":\"kdeconnect.share.request\",\"body\":{\"filename\":\"x\"}}") == EMPTY
+    assert st.next_id == 3u64
+}
+
 test "battery event sends only on change and clamps charge" {
     let st = State.new()
     let r1 = on_event_bytes(mut st, "{\"type\":\"battery\",\"charge\":85,\"charging\":true}")

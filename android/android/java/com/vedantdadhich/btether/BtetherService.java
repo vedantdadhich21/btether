@@ -34,6 +34,9 @@ import android.widget.Toast;
 import org.json.JSONException;
 import org.json.JSONObject;
 
+import java.io.File;
+import java.util.ArrayDeque;
+import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -400,6 +403,46 @@ public class BtetherService extends Service implements Transport.Listener, Blood
                 case "ring":
                     startRing();
                     break;
+                case "file_fetch": {
+                    String name = a.optString("name", "ReceivedFile");
+                    long size = a.optLong("size", 0L);
+                    int port = a.optInt("port", 0);
+                    String ip = transport == null ? null : transport.getPeerAddress();
+                    if (ip == null || size <= 0 || port <= 0) {
+                        Log.w(TAG, "file_fetch ignored (ip=" + ip + " size=" + size + " port=" + port + ")");
+                        break;
+                    }
+                    File dir = getExternalFilesDir(null);
+                    File baseDir = dir != null ? new File(dir, "received") : new File(getFilesDir(), "received");
+                    String clean = sanitizeFileName(name);
+                    if (new File(baseDir, clean).exists()) {
+                        clean = System.currentTimeMillis() + "-" + clean;
+                    }
+                    final File dest = new File(baseDir, clean);
+                    final String cleanName = clean;
+                    Log.i(TAG, "receiving file " + cleanName + " (" + size + " bytes) from " + ip + ":" + port);
+                    transport.fetchPayloadAsync(ip, port, size, dest, new Transport.FetchListener() {
+                        @Override
+                        public void onDone(boolean ok, String detail) {
+                            if (ok) {
+                                Log.i(TAG, "file received: " + cleanName);
+                                Handler h = mainHandler;
+                                if (h != null) {
+                                    h.post(new Runnable() {
+                                        @Override
+                                        public void run() {
+                                            Toast.makeText(BtetherService.this,
+                                                    "Received " + cleanName, Toast.LENGTH_SHORT).show();
+                                        }
+                                    });
+                                }
+                            } else {
+                                Log.w(TAG, "file fetch failed for " + cleanName + ": " + detail);
+                            }
+                        }
+                    });
+                    break;
+                }
                 case "stop_ring":
                     stopRing();
                     break;
@@ -409,6 +452,110 @@ public class BtetherService extends Service implements Transport.Listener, Blood
         } catch (Throwable t) {
             Log.e(TAG, "action " + type + " failed", t);
         }
+    }
+
+    // ------------------------------------------------------------------ file sharing (phone -> Mac)
+
+    /** One file queued by ShareActivity for sending to the Mac. */
+    public static final class ShareItem {
+        public final File file;
+        public final String name;
+        public final boolean temp;
+
+        public ShareItem(File file, String name, boolean temp) {
+            this.file = file;
+            this.name = name;
+            this.temp = temp;
+        }
+    }
+
+    private final ArrayDeque<ShareItem> fileQueue = new ArrayDeque<>();
+    private boolean fileSending;
+
+    /** Static entry point for ShareActivity: queue files; they are sent one at a time. */
+    public static void sendSharedFiles(List<ShareItem> items) {
+        BtetherService s = sInstance;
+        if (s == null || items == null || items.isEmpty()) {
+            Log.d(TAG, "sendSharedFiles dropped (service not running)");
+            return;
+        }
+        synchronized (s.fileQueue) {
+            s.fileQueue.addAll(items);
+        }
+        s.startNextFile();
+    }
+
+    /** Static entry point for ShareActivity text shares. */
+    public static void sendSharedText(String text) {
+        if (text == null || text.isEmpty()) return;
+        try {
+            JSONObject ev = new JSONObject();
+            ev.put("type", "share_text");
+            ev.put("text", text);
+            BtetherService.postEvent(ev);
+        } catch (JSONException e) {
+            Log.w(TAG, "share_text event: " + e);
+        }
+    }
+
+    private void startNextFile() {
+        final ShareItem item;
+        synchronized (fileQueue) {
+            if (fileSending) return;
+            item = fileQueue.pollFirst();
+            if (item == null) return;
+            fileSending = true;
+        }
+        Transport t = transport;
+        if (t == null) {
+            synchronized (fileQueue) {
+                fileSending = false;
+            }
+            if (item.temp) item.file.delete();
+            Log.w(TAG, "file send aborted: transport unavailable");
+            return;
+        }
+        final long size = item.file.length();
+        t.servePayloadFileAsync(item.file, new Transport.PayloadListener() {
+            @Override
+            public void onListening(int port) {
+                try {
+                    JSONObject ev = new JSONObject();
+                    ev.put("type", "file_offer");
+                    ev.put("name", item.name);
+                    ev.put("size", size);
+                    ev.put("port", port);
+                    ev.put("time", System.currentTimeMillis());
+                    submitEvent(ev.toString());
+                    Log.i(TAG, "file offered " + item.name + " port=" + port + " bytes=" + size);
+                } catch (JSONException e) {
+                    Log.w(TAG, "file_offer event: " + e);
+                }
+            }
+
+            @Override
+            public void onDone(boolean ok, String detail) {
+                if (item.temp) item.file.delete();
+                Log.i(TAG, "file send done ok=" + ok + " name=" + item.name
+                        + (detail == null || detail.isEmpty() ? "" : " " + detail));
+                synchronized (fileQueue) {
+                    fileSending = false;
+                }
+                startNextFile();
+            }
+        });
+    }
+
+    static String sanitizeFileName(String raw) {
+        String name = raw == null ? "" : raw;
+        int slash = Math.max(name.lastIndexOf('/'), name.lastIndexOf('\\'));
+        if (slash >= 0) name = name.substring(slash + 1);
+        int start = 0;
+        while (start < name.length() && name.charAt(start) == '.') start++;
+        name = name.substring(start).trim();
+        if (name.isEmpty()) name = "ReceivedFile";
+        if (name.length() > 180) name = name.substring(0, 180);
+        return name;
     }
 
     // ------------------------------------------------------------------ clipboard (Mac -> Android)

@@ -289,6 +289,39 @@ priv fn build_art_transfer_packet(id: u64, size: i64, port: i64) -> str {
     out
 }
 
+/// KDE file-share packet (phone -> Mac): same top-level payload fields, body mirrors
+/// the Mac daemon's mk_share_file_packet shape.
+priv fn build_file_packet(id: u64, name: str, size: i64, port: i64, ts_ms: i64) -> str {
+    let out: str = ""
+    out.push("{\"id\":")
+    out.push_u64(id)
+    out.push(",\"type\":\"kdeconnect.share.request\",\"body\":{\"filename\":")
+    push_json_str(mut out, name)
+    out.push(",\"creationTime\":")
+    out.push_i64(ts_ms)
+    out.push(",\"lastModified\":")
+    out.push_i64(ts_ms)
+    out.push(",\"open\":false,\"numberOfFiles\":1,\"totalPayloadSize\":")
+    out.push_i64(size)
+    out.push("},\"payloadSize\":")
+    out.push_i64(size)
+    out.push(",\"payloadTransferInfo\":{\"port\":")
+    out.push_i64(port)
+    out.push("}}")
+    out
+}
+
+priv fn file_fetch_action(name: str, size: i64, port: i64) -> str {
+    let out: str = "{\"type\":\"file_fetch\",\"name\":"
+    push_json_str(mut out, name)
+    out.push(",\"size\":")
+    out.push_i64(size)
+    out.push(",\"port\":")
+    out.push_i64(port)
+    out.push_byte('}')
+    out
+}
+
 priv fn media_equal(a: MediaState, b: MediaState) -> bool {
     a.title == b.title
         && a.artist == b.artist
@@ -331,6 +364,13 @@ priv fn top_bool(v: std.json.Value, key: str) -> Option<bool> {
 priv fn top_i64(v: std.json.Value, key: str) -> Option<i64> {
     let .Some(f) = v.get_view(key) else { return .None }
     f.as_i64()
+}
+
+/// Reads top-level payloadTransferInfo.port (KDE payload side channel), 0 when absent.
+priv fn top_payload_port(packet: std.json.Value) -> i64 {
+    let .Some(pt) = packet.get_view("payloadTransferInfo") else { return 0i64 }
+    let .Some(f) = pt.get_view("port") else { return 0i64 }
+    f.as_i64() ?? 0i64
 }
 
 priv fn body_text(packet: std.json.Value, key: str) -> Option<str> {
@@ -440,6 +480,18 @@ priv fn dispatch_packet(mut st: State, packet: std.json.Value, mut resp: Respons
             }
             .None => {}
         }
+    } else if kind == "kdeconnect.share.request" {
+        // Mac -> phone file offer: Java fetches size bytes from ip:port over TLS.
+        match body_text(packet, "filename") {
+            .Some(name) => {
+                let size = top_i64(packet, "payloadSize") ?? 0i64
+                let port = top_payload_port(packet)
+                if name.len() > 0u64 && size > 0i64 && port > 0i64 && port <= 65535i64 {
+                    resp.actions.push(file_fetch_action(name, size, port))
+                }
+            }
+            .None => {}
+        }
     } else if kind == "kdeconnect.findmyphone.request" {
         resp.actions.push(action_none("ring"))
     } else {
@@ -509,6 +561,25 @@ priv fn dispatch_event(mut st: State, event: std.json.Value, mut resp: Response)
         if size > 0i64 && port > 0i64 && port <= 65535i64 {
             let pid = take_id(mut st)
             resp.sends.push(build_art_transfer_packet(pid, size, port))
+        }
+    } else if kind == "file_offer" {
+        // ShareActivity bound a one-shot payload listener; announce the file to the Mac.
+        let name = top_text(event, "name") ?? ""
+        let size = top_i64(event, "size") ?? 0i64
+        let port = top_i64(event, "port") ?? 0i64
+        let ts = top_i64(event, "time") ?? 0i64
+        if name.len() > 0u64 && size > 0i64 && port > 0i64 && port <= 65535i64 {
+            let pid = take_id(mut st)
+            resp.sends.push(build_file_packet(pid, name, size, port, ts))
+        }
+    } else if kind == "share_text" {
+        let text = top_text(event, "text") ?? ""
+        if text.len() > 0u64 {
+            let body: str = "{\"text\":"
+            push_json_str(mut body, text)
+            body.push_byte('}')
+            let pid = take_id(mut st)
+            resp.sends.push(build_packet(pid, "kdeconnect.share.request", body))
         }
     } else if kind == "transport" {
         // On a fresh Mac connection, forget what was last sent while disconnected: the

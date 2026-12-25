@@ -9,6 +9,9 @@ import org.json.JSONObject;
 
 import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
@@ -74,14 +77,16 @@ public final class Transport {
             "kdeconnect.notification.request",
             "kdeconnect.notification.reply",
             "kdeconnect.mpris.request",
-            "kdeconnect.findmyphone.request"
+            "kdeconnect.findmyphone.request",
+            "kdeconnect.share.request"
     };
     private static final String[] OUTGOING_CAPABILITIES = {
             "kdeconnect.ping",
             "kdeconnect.clipboard",
             "kdeconnect.notification",
             "kdeconnect.battery",
-            "kdeconnect.mpris"
+            "kdeconnect.mpris",
+            "kdeconnect.share.request"
     };
 
     public interface Listener {
@@ -213,13 +218,7 @@ public final class Transport {
         }
         final SSLServerSocket server;
         try {
-            Identity.Credentials creds = Identity.getOrCreateCredentials(app);
-            SSLContext ssl = SSLContext.getInstance("TLS");
-            ssl.init(new KeyManager[]{new AliasKeyManager(creds.alias, creds.privateKey, creds.chain)},
-                    new TrustManager[]{new PinTrustManager(app)}, new SecureRandom());
-            server = (SSLServerSocket) ssl.getServerSocketFactory().createServerSocket(0);
-            server.setSoTimeout(20000);
-            server.setNeedClientAuth(true);
+            server = bindPayloadServer();
         } catch (Throwable t) {
             Log.w(TAG, "payload bind failed: " + t);
             listener.onDone(false, "bind failed: " + t);
@@ -237,14 +236,7 @@ public final class Transport {
                     Socket raw = server.accept();
                     tls = (SSLSocket) raw;
                     tls.setUseClientMode(false);
-                    try {
-                        List<String> allowed = new ArrayList<>();
-                        for (String p : tls.getSupportedProtocols()) {
-                            if ("TLSv1.3".equals(p) || "TLSv1.2".equals(p)) allowed.add(p);
-                        }
-                        if (!allowed.isEmpty()) tls.setEnabledProtocols(allowed.toArray(new String[0]));
-                    } catch (Throwable ignored) {
-                    }
+                    restrictTlsProtocols(tls);
                     tls.setSoTimeout(15000);
                     tls.setTcpNoDelay(true);
                     tls.startHandshake();
@@ -263,6 +255,162 @@ public final class Transport {
                 listener.onDone(ok, detail);
             }
         }, "btether-payload");
+        th.setDaemon(true);
+        th.start();
+    }
+
+    /** Current TLS peer address (Mac IP), or null when disconnected. */
+    public String getPeerAddress() {
+        Connection c = active;
+        return c == null || c.closed ? null : c.peerAddress;
+    }
+
+    private SSLServerSocket bindPayloadServer() throws Exception {
+        Identity.Credentials creds = Identity.getOrCreateCredentials(app);
+        SSLContext ssl = SSLContext.getInstance("TLS");
+        ssl.init(new KeyManager[]{new AliasKeyManager(creds.alias, creds.privateKey, creds.chain)},
+                new TrustManager[]{new PinTrustManager(app)}, new SecureRandom());
+        SSLServerSocket server = (SSLServerSocket) ssl.getServerSocketFactory().createServerSocket(0);
+        server.setSoTimeout(20000);
+        server.setNeedClientAuth(true);
+        return server;
+    }
+
+    private static void restrictTlsProtocols(SSLSocket tls) {
+        try {
+            List<String> allowed = new ArrayList<>();
+            for (String p : tls.getSupportedProtocols()) {
+                if ("TLSv1.3".equals(p) || "TLSv1.2".equals(p)) allowed.add(p);
+            }
+            if (!allowed.isEmpty()) tls.setEnabledProtocols(allowed.toArray(new String[0]));
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /**
+     * Streams a file to the Mac over a one-shot TLS payload channel (phone = TLS server).
+     * The file is streamed in chunks, never loaded whole into memory. The listener's
+     * onListening fires synchronously after bind so the caller can announce the port.
+     */
+    public void servePayloadFileAsync(final File file, PayloadListener listener) {
+        if (file == null || !file.isFile() || file.length() == 0) {
+            listener.onDone(false, "empty or missing file");
+            return;
+        }
+        final SSLServerSocket server;
+        try {
+            server = bindPayloadServer();
+        } catch (Throwable t) {
+            Log.w(TAG, "payload file bind failed: " + t);
+            listener.onDone(false, "bind failed: " + t);
+            return;
+        }
+        int port = server.getLocalPort();
+        listener.onListening(port);
+        Thread th = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                boolean ok = false;
+                String detail = "";
+                SSLSocket tls = null;
+                FileInputStream in = null;
+                try {
+                    Socket raw = server.accept();
+                    tls = (SSLSocket) raw;
+                    tls.setUseClientMode(false);
+                    restrictTlsProtocols(tls);
+                    tls.setSoTimeout(20000);
+                    tls.setTcpNoDelay(true);
+                    tls.startHandshake();
+                    in = new FileInputStream(file);
+                    OutputStream out = tls.getOutputStream();
+                    byte[] buf = new byte[65536];
+                    long remaining = file.length();
+                    int n;
+                    while ((n = in.read(buf)) > 0) {
+                        out.write(buf, 0, n);
+                        remaining -= n;
+                        if (remaining < 0) break;
+                    }
+                    out.flush();
+                    ok = remaining == 0;
+                    if (!ok) detail = "file changed during send";
+                    Log.i(TAG, "payload file served " + file.getName() + " bytes=" + file.length()
+                            + " ok=" + ok);
+                } catch (Throwable t) {
+                    detail = t.toString();
+                    Log.w(TAG, "payload file serve failed: " + t);
+                } finally {
+                    closeQuietly(in);
+                    closeQuietly(tls);
+                    closeQuietly(server);
+                }
+                listener.onDone(ok, detail);
+            }
+        }, "btether-payload-file");
+        th.setDaemon(true);
+        th.start();
+    }
+
+    /** Callback for payload fetches (Mac -> phone file sharing). */
+    public interface FetchListener {
+        void onDone(boolean ok, String detail);
+    }
+
+    /**
+     * Fetches exactly `size` bytes from the Mac's payload listener (Mac = TLS server,
+     * phone = TLS client presenting/verifying the pinned certificates), streaming to dest.
+     */
+    public void fetchPayloadAsync(final String hostIp, final int port, final long size,
+                                  final File dest, final FetchListener listener) {
+        Thread th = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                boolean ok = false;
+                String detail = "";
+                SSLSocket tls = null;
+                FileOutputStream out = null;
+                try {
+                    Socket raw = new Socket();
+                    raw.connect(new InetSocketAddress(hostIp, port), 10000);
+                    raw.setTcpNoDelay(true);
+                    Identity.Credentials creds = Identity.getOrCreateCredentials(app);
+                    SSLContext ssl = SSLContext.getInstance("TLS");
+                    ssl.init(new KeyManager[]{new AliasKeyManager(creds.alias, creds.privateKey, creds.chain)},
+                            new TrustManager[]{new PinTrustManager(app)}, new SecureRandom());
+                    tls = (SSLSocket) ssl.getSocketFactory().createSocket(raw, hostIp, port, true);
+                    tls.setUseClientMode(true);
+                    restrictTlsProtocols(tls);
+                    tls.setSoTimeout(20000);
+                    tls.startHandshake();
+                    File parent = dest.getParentFile();
+                    if (parent != null) parent.mkdirs();
+                    out = new FileOutputStream(dest);
+                    InputStream in = tls.getInputStream();
+                    byte[] buf = new byte[65536];
+                    long received = 0;
+                    while (received < size) {
+                        int want = (int) Math.min(buf.length, size - received);
+                        int n = in.read(buf, 0, want);
+                        if (n < 0) break;
+                        out.write(buf, 0, n);
+                        received += n;
+                    }
+                    out.flush();
+                    ok = received == size;
+                    if (!ok) detail = "received " + received + " of " + size + " bytes";
+                    Log.i(TAG, "payload fetched " + dest.getName() + " bytes=" + received + " ok=" + ok);
+                } catch (Throwable t) {
+                    detail = t.toString();
+                    Log.w(TAG, "payload fetch failed: " + t);
+                } finally {
+                    closeQuietly(out);
+                    closeQuietly(tls);
+                }
+                if (!ok) dest.delete();
+                listener.onDone(ok, detail);
+            }
+        }, "btether-fetch");
         th.setDaemon(true);
         th.start();
     }
@@ -582,6 +730,22 @@ public final class Transport {
         if (s == null) return;
         try {
             s.close();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void closeQuietly(InputStream in) {
+        if (in == null) return;
+        try {
+            in.close();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void closeQuietly(OutputStream out) {
+        if (out == null) return;
+        try {
+            out.close();
         } catch (Throwable ignored) {
         }
     }

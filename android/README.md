@@ -19,6 +19,7 @@ so the Mac app works with this app instead of KDE Connect Android.
 | Clipboard | phone → Mac | Automatic while the btether app has window focus (e.g. switch back to it), one tap on **Send clipboard** in the ongoing notification / Setup screen, or fully automatic in the background when the optional btether keyboard is selected as the default IME. Android 10+ allows background clipboard reads only for the focused app or the selected keyboard (not for ordinary apps, FGSs or accessibility services); keeping Gboard selected keeps the focused/one-tap paths. |
 | Keyboard (IME) | phone | Optional minimal QWERTY keyboard (`BtetherIme`, enable/select in the Setup screen's Keyboard section). Selecting it turns on background clipboard auto-sync; switch back to Gboard any time. |
 | Media | both ways | Phone playback state and metadata → Mac (single active player named `btether`: title, artist, album, playing, position, length, capabilities, album art). Album art is downscaled to ≤512px JPEG and fetched by the Mac over the KDE payload side channel (TLS to the phone's one-shot payload listener). Mac → phone `Play`, `Pause`, `PlayPause`, `Next`, `Previous`, `Stop`. |
+| Files | both ways | Phone → Mac: share from any app via the Android share sheet (**btether** target) — files stream to the Mac's `~/Downloads`, shared text/links go to the Mac clipboard + banner. Mac → phone: `btether sendfile <path>` lands in `Android/data/com.vedantdadhich.btether/files/received/`. Transfers use the KDE payload side channel (one-shot TLS listener per file, streamed in chunks, never buffered whole). |
 | Send clipboard shortcuts | phone | Quick Settings tile ("Send clipboard", add via QS Edit) and a home-screen widget button — both launch the transparent clipboard reader without opening the app. The ongoing service notification also has a **Send clipboard** action. |
 | Battery | phone → Mac | Snapshot on every connect and updates on change (charge, charging). |
 | Find phone | Mac → phone | Plays the alarm/ringtone on the alarm stream, looping, 60 s timeout; stop from the notification's **Stop ring** action. |
@@ -26,9 +27,9 @@ so the Mac app works with this app instead of KDE Connect Android.
 | Discovery | LAN | UDP 1716 identity broadcast every 4 s while disconnected (limited + interface broadcasts), so the Mac updates `peer_ip` automatically. |
 | Setup | phone UI | Status, permission shortcuts, start/stop, device ID / certificate fingerprint / copyable `peer_id`/`peer_fp`/`peer_ip` config, optional Mac pin, native core test, start on boot, battery-optimization request. |
 
-Out of scope in v0: SMS, contacts, file transfer, SFTP, remote input/mousepad, lock/mute, OTP
-detection (the Mac side still does OTP detection on normal mirrored notifications), multi-Mac
-support, pairing screens, automatic phone→Mac clipboard in the background.
+Out of scope in v0: SMS, contacts, SFTP, remote input/mousepad, lock/mute, OTP
+detection on the phone (the Mac side still does OTP detection on mirrored notifications), multi-Mac
+support, phone-side pairing screens.
 
 ## Install and connect
 
@@ -166,7 +167,9 @@ to the Mac without the app ever being opened. KDE Connect Android was uninstalle
 and replaced by this app.
 Album art was verified with a real playing session: the artwork (300×300 JPEG) is fetched by
 the Mac over the payload side channel and saved as `~/.cache/btether/albumart.img` for the
-popover/window thumbnail. The QS tile service and widget provider are registered on-device;
+popover/window thumbnail. File sharing was likewise verified both ways on the CMF: a
+share-sheet file (content URI) arrived byte-identical in `~/Downloads`, shared text landed on
+the Mac clipboard, and a Mac `sendfile` arrived byte-identical in the phone's `received/`. The QS tile service and widget provider are registered on-device;
 their tap target is the same transparent clipboard reader proven via the service notification's
 **Send clipboard** action. Re-verified after the optimization pass (artwork fingerprint/key
 caching without retaining source bitmaps or re-encoding unchanged art, cached package labels,

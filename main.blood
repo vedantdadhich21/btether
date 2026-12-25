@@ -1255,11 +1255,17 @@ priv fn handle_packet(v: std.json.Value, device_name: str, peer_id: str, peer_ip
                 let src: str = state_get(home, "peer_name")
                 let who: str = if src.is_empty() { "phone" } else { src }
                 ui_alert(home, "Shared from $who", t)
+                let prc: i32 = Kdc.pb_accept(t)
+                if prc < 0i32 { let _ = Kdc.set_clipboard(t) }
+                log_line("shared text copied to clipboard (${t.len} bytes)")
             } else if pkt_body_str(v, "url") is .Some(u) {
                 log_line("share url (${u.len} bytes)")
                 let src: str = state_get(home, "peer_name")
                 let who: str = if src.is_empty() { "phone" } else { src }
                 ui_alert(home, "Shared link from $who", u)
+                let prc2: i32 = Kdc.pb_accept(u)
+                if prc2 < 0i32 { let _ = Kdc.set_clipboard(u) }
+                log_line("shared link copied to clipboard (${u.len} bytes)")
             } else if pkt_body_str(v, "filename") is .Some(f) {
                 let port_opt: Option<str> = if vget(v, "payloadTransferInfo") is .Some(pt) {
                     if vget(pt, "port") is .Some(pv) { vnumstr(pv) } else { .None }
