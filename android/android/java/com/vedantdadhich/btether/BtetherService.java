@@ -19,12 +19,14 @@ import android.media.MediaPlayer;
 import android.media.Ringtone;
 import android.media.RingtoneManager;
 import android.net.Uri;
+import android.net.wifi.WifiManager;
 import android.os.BatteryManager;
 import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.PersistableBundle;
+import android.os.PowerManager;
 import android.os.SystemClock;
 import android.util.Log;
 import android.widget.Toast;
@@ -72,6 +74,8 @@ public class BtetherService extends Service implements Transport.Listener, Blood
     private Transport transport;
     private Handler mainHandler;
     private RingPlayer ring;
+    private PowerManager.WakeLock wakeLock;
+    private WifiManager.WifiLock wifiLock;
 
     // Battery snapshot, written on main thread, read anywhere.
     private volatile boolean hasBattery;
@@ -124,6 +128,7 @@ public class BtetherService extends Service implements Transport.Listener, Blood
         createChannel();
         registerBatteryReceiver();
         registerClipboardListener();
+        acquireKeepAliveLocks();
 
         transport = new Transport(this, this);
         transport.start();
@@ -167,6 +172,7 @@ public class BtetherService extends Service implements Transport.Listener, Blood
         } catch (Throwable ignored) {
         }
         unregisterClipboardListener();
+        releaseKeepAliveLocks();
 
         final ExecutorService ex = coreExecutor;
         coreExecutor = null;
@@ -437,6 +443,52 @@ public class BtetherService extends Service implements Transport.Listener, Blood
         String last = sLastRemoteClip;
         return text != null && last != null && text.equals(last)
                 && (SystemClock.elapsedRealtime() - sLastRemoteClipAt) < 5000L;
+    }
+
+    // ------------------------------------------------------------------ keep-alive locks
+
+    /**
+     * Holds a partial WakeLock + low-latency Wi-Fi lock for the service lifetime. Without these,
+     * aggressive OEM sleep (Wi-Fi off / process frozen with screen off) makes the phone
+     * unreachable: the Mac dials forever while the kernel never delivers to the app. Released
+     * in onDestroy (service stopped via notification Stop / app killed).
+     */
+    private void acquireKeepAliveLocks() {
+        try {
+            PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+            if (pm != null) {
+                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "btether:keepalive");
+                wakeLock.setReferenceCounted(false);
+                wakeLock.acquire();
+                Log.i(TAG, "wake lock acquired");
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "wake lock failed: " + t);
+        }
+        try {
+            WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+            if (wm != null) {
+                wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "btether:wifi");
+                wifiLock.setReferenceCounted(false);
+                wifiLock.acquire();
+                Log.i(TAG, "wifi lock acquired");
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "wifi lock failed: " + t);
+        }
+    }
+
+    private void releaseKeepAliveLocks() {
+        try {
+            if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
+        } catch (Throwable ignored) {
+        }
+        wakeLock = null;
+        try {
+            if (wifiLock != null && wifiLock.isHeld()) wifiLock.release();
+        } catch (Throwable ignored) {
+        }
+        wifiLock = null;
     }
 
     // ------------------------------------------------------------------ clipboard listener (service)

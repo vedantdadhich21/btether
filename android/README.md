@@ -195,7 +195,8 @@ ws/apps/btether/                     Blood package: engine.blood, btether.blood,
 android/AndroidManifest.xml          components + permissions
 android/java/com/vedantdadhich/btether/
   SetupActivity.java                 setup/status/config UI
-  BtetherService.java                foreground service, core executor, actions, battery, ring
+  BtetherService.java                foreground service, core executor, actions, battery, ring,
+                                     keep-alive WakeLock + low-latency Wi-Fi lock (screen-off)
   Transport.java                     TCP/UDP transport, role-inverted TLS, UDP discovery
   NotificationService.java           NLS mirror/reply/dismiss + media controller tracking
   Identity.java                      AndroidKeyStore EC P-256 identity + fingerprints

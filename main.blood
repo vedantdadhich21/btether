@@ -1590,7 +1590,14 @@ priv fn run_daemon(peer_id_cfg: str, peer_fp_cfg: str, peer_ip_cfg: str, device_
                 let n: i32 = Kdc.udp_recv(udp_fd, mut ubuf, mut fbuf)
                 if n <= 0 { break }
                 let text: str = std.text.from_utf8_lossy(ubuf[0..n.to_u64()])
-                let from_ip: str = std.text.from_utf8_lossy(fbuf).trim().clone()
+                // fbuf holds a NUL-terminated IP in a fixed 64-byte buffer (reused across
+                // packets): truncate at the first NUL or the learned peer_ip is garbage.
+                let ip_len: u64 = 0u64
+                for i in 0..fbuf.len() {
+                    if fbuf[i] == 0u8 { break }
+                    ip_len = i + 1u64
+                }
+                let from_ip: str = std.text.from_utf8_lossy(fbuf[0..ip_len]).trim().clone()
                 if parse_packet(text) is .Some(v) {
                     if pkt_type(v) is .Some(kind) {
                         if kind == "kdeconnect.identity" {
