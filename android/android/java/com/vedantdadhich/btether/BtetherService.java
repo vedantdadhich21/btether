@@ -420,7 +420,7 @@ public class BtetherService extends Service implements Transport.Listener, Blood
             ev.put("type", "battery");
             ev.put("charge", lastCharge);
             ev.put("charging", lastCharging);
-            AppState.lastBattery = ev.toString();
+            AppState.lastBattery = lastCharge + "%" + (lastCharging ? " charging" : "");
             submitEvent(ev.toString());
         } catch (JSONException e) {
             Log.w(TAG, "battery event: " + e);
